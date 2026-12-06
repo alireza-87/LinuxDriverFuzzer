@@ -201,11 +201,19 @@ def fuzz(run_id: str = typer.Argument(..., help="run id (directory name under ru
          snapshot: bool = typer.Option(True, "--snapshot/--no-snapshot",
                                        help="every testcase starts from the same VM state (restored "
                                             "in QEMU); a guest crash restores instead of rebooting"),
+         time_limit: str = typer.Option("", "--time", help="fuzzing time limit: 3600, 30m, 8h, 2d, 1h30m "
+                                                    "(default: until stopped; VM boot not counted). "
+                                                    "On resume it replaces the campaign's limit"),
          headless: bool = typer.Option(False, help="no AFL UI (for long runs: use with nohup / docker logs)"),
          prepare_only: bool = typer.Option(False, help="prepare the campaign, don't start it")) -> None:
     """Fuzz a run's driver through its generated device (AFL++, TCG coverage)."""
-    from .fuzz.campaign import Campaign, current, prepare
+    from .fuzz.campaign import Campaign, current, format_duration, parse_duration, prepare
     run_dir = paths().runs / run_id
+    try:
+        max_seconds = parse_duration(time_limit)
+    except ValueError as e:
+        con.print(f"[red]{e}[/]")
+        raise typer.Exit(2)
     if name and (run_dir / "fuzz" / name / "campaign.json").is_file():
         camp = Campaign(run_dir, name)
         if not current(camp):
@@ -213,12 +221,16 @@ def fuzz(run_id: str = typer.Argument(..., help="run id (directory name under ru
                       "use a new --name[/]")
             raise typer.Exit(1)
         con.print(f"resuming campaign {camp.dir}")
+        if time_limit:
+            camp.set_time_limit(max_seconds)
     else:
         camp = prepare(run_dir, name=name, mode=mode, window_ms=window_ms, starve_ms=starve_ms,
                        timeout_ms=timeout_ms, exercise=exercise,
                        extra_ranges=extra_ranges, scope=scope, counts=counts, calib_runs=calib_runs,
                        exclude_funcs=[f.strip() for f in exclude.split(",") if f.strip()],
-                       stuck_testcases=stuck, restart_every=restart_every, snapshot=snapshot, log=lambda m: con.print(f"[dim]{m}[/]"))
+                       stuck_testcases=stuck, restart_every=restart_every, snapshot=snapshot,
+                       max_seconds=max_seconds, log=lambda m: con.print(f"[dim]{m}[/]"))
+    con.print(f"time limit: {format_duration(camp.config().get('max_seconds', 0))}")
     if prepare_only:
         return
     camp.stop()   # a leftover container of this campaign

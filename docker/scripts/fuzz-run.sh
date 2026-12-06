@@ -37,5 +37,13 @@ VDEVGEN_SHIM_LOG=$(jq ".get('shim_log', '')")      # diagnostics: one line per t
 [[ -n "$VDEVGEN_SHIM_LOG" ]] && export VDEVGEN_SHIM_LOG
 in="$camp/seeds"
 [[ -d "$camp/out/default/queue" ]] && in=-          # resume
-afl-fuzz -i "$in" -o "$camp/out" -t "$(jq "['afl_timeout_ms']")" -m none \
-    -- "$(jq "['shim']")" "$(jq "['ctl']")"
+limit=()                                            # time limit: fuzzing seconds, 0 = until stopped
+max_s=$(jq ".get('max_seconds', 0)")
+if [[ "$max_s" -gt 0 ]]; then
+    limit=(-V "$max_s")
+    log "time limit: AFL stops after ${max_s}s of fuzzing"
+fi
+afl-fuzz -i "$in" -o "$camp/out" -t "$(jq "['afl_timeout_ms']")" -m none "${limit[@]}" \
+    -- "$(jq "['shim']")" "$(jq "['ctl']")" && rc=0 || rc=$?
+[[ "$max_s" -gt 0 ]] && log "afl-fuzz finished (time limit ${max_s}s; rc=$rc); results: $camp/out"
+exit $rc

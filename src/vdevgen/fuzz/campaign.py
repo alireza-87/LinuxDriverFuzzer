@@ -91,6 +91,12 @@ class Campaign:
     def stop(self) -> None:
         dockerenv.stop_container(self.container)
 
+    def set_time_limit(self, seconds: int) -> None:
+        """AFL's fuzzing time limit for the next start (0 = until stopped)"""
+        cfg = self.config()
+        cfg["max_seconds"] = int(seconds)
+        (self.dir / "campaign.json").write_text(json.dumps(cfg, indent=2))
+
     def status(self) -> dict:
         out: dict = {}
         f = self.dir / "status.json"
@@ -190,13 +196,49 @@ def snapshot_state_outside_instance(code: str) -> list[dict]:
     return out
 
 
+_DURATION = re.compile(r"(\d+)\s*([smhd]?)")
+
+
+def parse_duration(text: str | int | None) -> int:
+    """Fuzzing time limit -> seconds; 0 = until stopped.
+    Accepts 3600, "90s", "30m", "8h", "2d", "1h30m"; "" / "0" / None = no limit."""
+    if text is None:
+        return 0
+    if isinstance(text, int):
+        return max(0, text)
+    t = text.strip().lower().replace(" ", "")
+    if t in ("", "0", "none", "unlimited"):
+        return 0
+    pos, total = 0, 0
+    for m in _DURATION.finditer(t):
+        if m.start() != pos:
+            break
+        total += int(m.group(1)) * {"": 1, "s": 1, "m": 60, "h": 3600, "d": 86400}[m.group(2)]
+        pos = m.end()
+    if pos != len(t):
+        raise ValueError(f"time limit {text!r}: use e.g. 3600, 30m, 8h, 2d or 1h30m (empty = until stopped)")
+    return total
+
+
+def format_duration(sec: int) -> str:
+    if not sec:
+        return "until stopped"
+    out = []
+    for unit, n in (("d", 86400), ("h", 3600), ("m", 60), ("s", 1)):
+        if sec >= n:
+            out.append(f"{sec // n}{unit}")
+            sec %= n
+    return "".join(out)
+
+
 def prepare(run_dir: Path, name: str | None = None, mode: str = "payload", window_ms: int = 20,
             starve_ms: int = 200,
             timeout_ms: int = 2000, exercise: bool | None = None, memory: str = "1G", extra_ranges: str = "",
             scope: str = "driver", counts: bool = True, calib_runs: int = 6,
             exclude_funcs: list[str] | None = None, stuck_testcases: int = 28, restart_every: int = 0,
-            snapshot: bool = True, log=print) -> Campaign:
-    """Create (or refresh) a campaign for a run's best device."""
+            snapshot: bool = True, max_seconds: int = 0, log=print) -> Campaign:
+    """Create (or refresh) a campaign for a run's best device.
+    max_seconds: AFL stops after this much fuzzing time (0 = until stopped)."""
     rec = RunRecord.load(run_dir)
     arch = rec.config.arch
     if arch not in MODULE_RANGES:
@@ -323,6 +365,7 @@ def prepare(run_dir: Path, name: str | None = None, mode: str = "payload", windo
         "ctl": ctl, "shim": f"{p.C_WORK}/{FUZZ_BUILD}/vdevgen-shim",
         "ranges": ranges, "window_ms": window_ms, "starve_ms": starve_ms, "timeout_ms": timeout_ms,
         "afl_timeout_ms": 600000,       # the shim bounds each testcase itself
+        "max_seconds": int(max_seconds),  # afl-fuzz -V (fuzzing time; VM boot not counted); 0 = no limit
         "snapshot": snapshot, "snapshot_warnings": snapshot_warnings, "scope": scope or "driver",
         "scope_modules": sc.modules, "scope_dir_modules": sc.dir_modules,
         "scope_all_modules": sc.all_modules, "scope_dirs": sc.dirs,
