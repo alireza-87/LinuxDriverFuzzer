@@ -1,0 +1,36 @@
+# PCI specifics
+
+- Headers: `struct PCIDevice`, `PCIDeviceClass`, `PCI_DEVICE_CLASS()`, `pci_dma_read()`,
+  `pci_dma_write()` and `pci_set_irq()` are declared in **`"hw/pci/pci_device.h"`** — include it
+  explicitly (`"hw/pci/pci.h"` alone leaves `PCIDevice` an incomplete type; the reference device
+  below only gets it indirectly through `"hw/pci/msi.h"`). Add `"hw/pci/msi.h"` only for MSI.
+- The device is attached as `{{ device_cmdline }}` (a conventional PCI / PCIe endpoint on the
+  root bus). Implement `INTERFACE_CONVENTIONAL_PCI_DEVICE` (or `INTERFACE_PCIE_DEVICE` if the
+  driver needs PCIe capabilities).
+- Set `vendor_id`, `device_id` (and `revision`, `subsystem_vendor_id`, `subsystem_id`,
+  `class_id` where the driver checks them) in `class_init` so they match an entry of the
+  driver's match table:
+{% for id in facts.ids[:12] %}  - `{{ id.short() }}`
+{% endfor %}{% if facts.ids|length > 12 %}  - ... {{ facts.ids|length - 12 }} more
+{% endif %}
+- Register every BAR the driver maps, with the right type and size:
+  port I/O (`PCI_BASE_ADDRESS_SPACE_IO`) if the driver uses `inb/outb/ioread*` on an I/O BAR,
+  memory (`PCI_BASE_ADDRESS_SPACE_MEMORY`) for `readl/writel`/`pci_iomap` of MMIO BARs.
+  Driver hardware access counts: {% for k, v in facts.hw_access.items() if v %}{{ k }}={{ v }}{% if not loop.last %}, {% endif %}{% endfor %}.
+- Interrupts: legacy INTx with `pci_set_irq(pdev, level)` (set `pci_config[PCI_INTERRUPT_PIN] = 1`);
+  add MSI (`msi_init`, `msi_notify`) only if the driver requires MSI.
+  If the driver requires **MSI-X** (`pci_alloc_irq_vectors(..., PCI_IRQ_MSIX)` with no INTx/MSI
+  fallback): `#include "hw/pci/msix.h"`, in realize `msix_init_exclusive_bar(pdev, nvec, <free BAR
+  number>, errp)` then `msix_vector_use(pdev, v)` for each vector; raise vector v with
+  `msix_notify(pdev, v)` (check `msix_enabled(pdev)`); in unrealize `msix_uninit_exclusive_bar(pdev)`.
+- DMA: `pci_dma_read(pdev, addr, buf, len)` / `pci_dma_write(pdev, addr, buf, len)`; only after the
+  driver enabled bus mastering. Descriptor rings live in guest memory at the addresses the
+  driver programs into the device registers.
+- Reference: a minimal, working PCI device from this exact QEMU tree. Use its includes and API
+  patterns (not its behaviour):
+
+{% for path, code in references %}`{{ path }}`:
+```c
+{{ code }}
+```
+{% endfor %}

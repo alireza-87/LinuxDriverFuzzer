@@ -1,0 +1,22 @@
+{{ initial_prompt }}
+
+# Previous attempt (iteration {{ iteration - 1 }}) — it did not pass yet
+
+Your previous `{{ filename }}`:
+
+```c
+{{ previous_code }}
+```
+
+## Result
+
+Reached stage: **{{ reached or "none" }}**. Failed at: **{{ failed_stage }}** — {{ failed_title }}.
+
+{{ failure_details }}
+
+{% if hints %}## Hints from the harness
+{% for h in hints %}- {{ h }}
+{% endfor %}{% endif %}
+
+Fix the problems above and return the **complete corrected file** `{{ filename }}` in one ```c block
+(same rules as before; keep everything that already worked).

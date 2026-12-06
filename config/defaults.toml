@@ -1,0 +1,41 @@
+# Defaults for runs; every value can be overridden from the TUI or CLI.
+
+[run]
+arch = "x86_64"
+max_iterations = 8
+# stop as soon as this stage passes: S1_COMPILE .. S6_DATA
+target_stage = "S6_DATA"
+# a generated device must route hardware->driver data through vdev_fuzz_*
+require_fuzz_hooks = true
+vm_timeout_s = 120
+vm_memory = "1G"
+vm_smp = 2
+settle_s = 2
+exercise_s = 3
+
+[prompt]
+# Same budget for every backend so the comparison is fair.
+# Rough tokens ~ chars / 3.5. Larger drivers are reduced function-by-function.
+source_budget_tokens = 24000
+template = "generate.md.j2"
+feedback_template = "feedback.md.j2"
+system_template = "system.md.j2"
+
+[llm.claude]
+# `claude` has no command that lists models: this list is offered in the TUI
+# and any other model name can be typed in.
+binary = "claude"
+models = ["fable", "opus", "sonnet", "haiku",
+          "claude-fable-5-2", "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"]
+default_model = "opus"
+effort = ""            # "", low, medium, high, xhigh, max
+timeout_s = 1800
+
+[llm.ollama]
+host = "http://localhost:11434"
+num_ctx = 65536
+temperature = 0.2
+# max generated tokens, thinking included; must fit in num_ctx next to the prompt
+num_predict = 40960
+think = true
+timeout_s = 3600

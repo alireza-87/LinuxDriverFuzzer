@@ -1,0 +1,20 @@
+# Single source of truth for every pinned upstream version.
+# Changing a value here and re-running `vdevgen setup` re-fetches and rebuilds.
+
+[qemu]
+version = "11.1.4"
+url = "https://download.qemu.org/qemu-{version}.tar.xz"
+
+[linux]
+# Latest longterm (LTS) release at time of writing.
+version = "6.18.66"
+url = "https://cdn.kernel.org/pub/linux/kernel/v{major}.x/linux-{version}.tar.xz"
+
+[buildroot]
+# 2025.02 is the 3-year LTS branch.
+version = "2025.02.20"
+url = "https://buildroot.org/downloads/buildroot-{version}.tar.xz"
+
+[docker]
+base_image = "debian:trixie-slim"
+builder_tag = "vdevgen/builder:2"

@@ -1,0 +1,291 @@
+#!/bin/sh
+# vdevgen guest agent — PID 1 of the initramfs.
+#
+# Kernel command line parameters (all optional except module):
+#   vdevgen.mode=verify|shell|fuzz
+#                               verify: run checks, print report, power off
+#                               shell : run checks, then give a root shell
+#                               fuzz  : load + bind, bring interfaces up, print
+#                                       FUZZ-READY, then keep the data path
+#                                       busy forever (no profiling)
+#   vdevgen.module=<name>       kernel module of the driver under test
+#   vdevgen.settle=<sec>        wait after modprobe (default 2)
+#   vdevgen.exercise=<sec>      time each interface is exercised (default 3)
+#
+# Report lines on the console start with "VDEVGEN:" and are parsed by the
+# host (src/vdevgen/run/report.py). Keep the format stable.
+
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev 2>/dev/null
+mkdir -p /dev/pts /tmp /run
+mount -t devpts devpts /dev/pts
+mount -t tmpfs tmpfs /tmp
+mount -t debugfs debugfs /sys/kernel/debug 2>/dev/null
+mount -t tracefs tracefs /sys/kernel/tracing 2>/dev/null
+hostname vdevgen 2>/dev/null
+
+MODE=verify; MODULE=; SETTLE=2; EXERCISE=3; KSYMS=0; FUZZLOOP=1
+for arg in $(cat /proc/cmdline); do
+    case "$arg" in
+        vdevgen.mode=*)     MODE=${arg#*=} ;;
+        vdevgen.module=*)   MODULE=${arg#*=} ;;
+        vdevgen.settle=*)   SETTLE=${arg#*=} ;;
+        vdevgen.exercise=*) EXERCISE=${arg#*=} ;;
+        vdevgen.ksyms=*)    KSYMS=${arg#*=} ;;     # fuzz diagnostics: dump module text symbols
+        vdevgen.fuzzloop=*) FUZZLOOP=${arg#*=} ;;  # 0: no background exercise while fuzzing
+    esac
+done
+MODU=$(echo "$MODULE" | tr - _)
+T=/sys/kernel/tracing
+
+r() { echo "VDEVGEN:$*"; }
+
+r "BOOT kernel=$(uname -r) mode=$MODE module=$MODULE"
+
+# ---------------------------------------------------------------- load driver
+# our_drivers: /sys/bus/<bus>/drivers/<drv> directories owned by $MODU
+our_drivers() {
+    for drv in /sys/bus/*/drivers/*; do
+        [ -L "$drv/module" ] || continue
+        [ "$(basename "$(readlink "$drv/module")")" = "$MODU" ] && echo "$drv"
+    done
+}
+# bound_devs <drv>: device names bound to a driver directory
+bound_devs() {
+    for l in "$1"/*; do
+        [ -L "$l" ] || continue
+        case "$(basename "$l")" in module|subsystem) continue ;; esac
+        basename "$l"
+    done
+}
+
+if [ -n "$MODULE" ]; then
+    out=$(modprobe "$MODULE" 2>&1); rc=$?
+    r "MODPROBE rc=$rc msg=$(echo "$out" | tr '\n' ' ')"
+    sleep 1
+    # Per-function hit counts of the module in every context (S6), with the
+    # ftrace function profiler. Module functions can only be filtered once
+    # the module is loaded, so: load, filter, enable, then re-run probe
+    # through sysfs (unbind+bind, or drivers_probe for unbound devices).
+    if [ "$rc" = 0 ] && [ -d "$T" ] && [ "$MODE" != fuzz ]; then
+        # (":mod:<name>" is rejected for some module names, so list the
+        # module's traceable functions explicitly)
+        grep "\[$MODU\]\$" $T/available_filter_functions | awk '{print $1}' > /tmp/ffuncs
+        if [ -s /tmp/ffuncs ] && cat /tmp/ffuncs > $T/set_ftrace_filter 2>/dev/null; then
+            # unbind first (outside the measurement), then start a fresh
+            # profile and bind again: remove() is not counted as coverage
+            for drv in $(our_drivers); do
+                for d in $(bound_devs "$drv"); do
+                    r "PREBOUND dev=$d"
+                    echo "$d" > "$drv/unbind" 2>/dev/null
+                    echo "$drv $d" >> /tmp/rebind
+                done
+            done
+            echo 1 > $T/function_profile_enabled && \
+                r "PROFILE enabled functions=$(grep -c . $T/set_ftrace_filter)"
+            if [ -s /tmp/rebind ]; then
+                while read -r drv d; do
+                    echo "$d" > "$drv/bind" 2>/dev/null
+                    r "REPROBE dev=$d rc=$?"
+                done < /tmp/rebind
+            else
+                for drv in $(our_drivers); do
+                    bus=$(echo "$drv" | cut -d/ -f4)
+                    for d in /sys/bus/$bus/devices/*; do
+                        [ -e "$d/driver" ] && continue
+                        echo "$(basename "$d")" > /sys/bus/$bus/drivers_probe 2>/dev/null
+                    done
+                    r "REPROBE unbound devices on $bus"
+                done
+            fi
+        else
+            r "PROFILE unavailable"
+        fi
+    fi
+    sleep "$SETTLE"
+fi
+
+# ----------------------------------------------------- what did it bind to?
+BOUND=
+for drv in $(our_drivers); do
+    bus=$(echo "$drv" | cut -d/ -f4)
+    r "DRIVER bus=$bus name=$(basename "$drv")"
+    for d in $(bound_devs "$drv"); do
+        p=$(readlink -f "$drv/$d")
+        r "BOUND bus=$bus dev=$d path=$p"
+        BOUND="$BOUND $p"
+    done
+done
+[ -z "$BOUND" ] && r "NOBIND"
+
+# bus-level view (helps the LLM when nothing bound)
+if [ -d /sys/bus/pci/devices ]; then
+    lspci -nnk 2>/dev/null | sed 's/^/VDEVGEN:LSPCI /'
+fi
+if [ -d /sys/bus/usb/devices ]; then
+    lsusb 2>/dev/null | sed 's/^/VDEVGEN:LSUSB /'
+fi
+
+# ------------------------------------------- interfaces the driver exposes
+IFACES=/tmp/ifaces
+: > $IFACES
+for p in $BOUND; do
+    for s in $(find "$p" -mindepth 2 -maxdepth 4 -name subsystem 2>/dev/null); do
+        d=$(dirname "$s")
+        sub=$(basename "$(readlink "$s")")
+        name=$(basename "$d")
+        devname=$(grep '^DEVNAME=' "$d/uevent" 2>/dev/null | cut -d= -f2)
+        r "IFACE subsystem=$sub name=$name devname=$devname path=$d"
+        echo "$sub $name ${devname:--} $d" >> $IFACES
+    done
+done
+
+# ------------------------------------------------ exercise the data path
+exercise() {
+    sub=$1; name=$2; devname=$3; d=$4
+    case "$sub" in
+        net)
+            ip link set "$name" up 2>&1 | sed 's/^/VDEVGEN:LOG /'
+            ip addr add 10.99.0.1/24 dev "$name" 2>/dev/null
+            ping -c 2 -W 1 -I "$name" 10.99.0.2 >/dev/null 2>&1
+            sleep "$EXERCISE"
+            st=$d/statistics
+            r "NET name=$name operstate=$(cat $d/operstate) carrier=$(cat $d/carrier 2>/dev/null) rx_packets=$(cat $st/rx_packets) rx_bytes=$(cat $st/rx_bytes) tx_packets=$(cat $st/tx_packets) rx_errors=$(cat $st/rx_errors)"
+            ;;
+        input)
+            [ -n "$devname" ] || return
+            n=$(timeout "$EXERCISE" cat "/dev/$devname" 2>/dev/null | wc -c)
+            r "READ subsystem=$sub dev=/dev/$devname bytes=$n"
+            ;;
+        hwmon)
+            for f in "$d"/*_input; do
+                [ -e "$f" ] || continue
+                r "HWMON $(basename "$f")=$(cat "$f" 2>&1)"
+            done
+            ;;
+        iio)
+            for f in "$d"/in_*_raw; do
+                [ -e "$f" ] || continue
+                r "IIO $(basename "$f")=$(cat "$f" 2>&1)"
+            done
+            ;;
+        block)
+            [ -n "$devname" ] || return
+            n=$(timeout "$EXERCISE" dd if="/dev/$devname" bs=4096 count=16 2>/dev/null | wc -c)
+            r "READ subsystem=$sub dev=/dev/$devname bytes=$n"
+            ;;
+        rtc)
+            r "RTC $(timeout "$EXERCISE" hwclock -r -f "/dev/$devname" 2>&1)"
+            ;;
+        watchdog)
+            r "SKIP subsystem=watchdog (opening it would arm it)"
+            ;;
+        bluetooth)
+            # user space receives HCI traffic through a raw HCI socket (hcidump)
+            command -v hciconfig >/dev/null || { r "SKIP subsystem=bluetooth (no bluez tools)"; return; }
+            hcidump -i "$name" -w "/tmp/$name.snoop" >/dev/null 2>&1 &
+            hd=$!
+            sleep 0.5
+            hciconfig "$name" up 2>&1 | sed 's/^/VDEVGEN:LOG /'
+            timeout "$EXERCISE" hcitool -i "$name" scan >/dev/null 2>&1
+            timeout "$EXERCISE" hcitool -i "$name" lescan >/dev/null 2>&1
+            sleep 1
+            kill "$hd" 2>/dev/null; wait "$hd" 2>/dev/null
+            up=$(hciconfig "$name" 2>/dev/null | grep -c "UP RUNNING")
+            st=$(hciconfig "$name" 2>/dev/null | sed -n 's/.*RX bytes:\([0-9]*\) acl:\([0-9]*\) sco:\([0-9]*\) events:\([0-9]*\) errors:\([0-9]*\).*/rx_bytes=\1 rx_acl=\2 rx_sco=\3 rx_events=\4 rx_errors=\5/p')
+            pk=$(hcidump -r "/tmp/$name.snoop" 2>/dev/null | grep -c '^>')
+            r "BT name=$name up=$up user_rx_packets=$pk $st"
+            ;;
+        *)
+            [ -n "$devname" ] && [ -c "/dev/$devname" ] || return
+            n=$(timeout "$EXERCISE" dd if="/dev/$devname" bs=256 count=16 2>/dev/null | wc -c)
+            r "READ subsystem=$sub dev=/dev/$devname bytes=$n"
+            ;;
+    esac
+}
+while read -r sub name devname d; do
+    [ "$devname" = "-" ] && devname=
+    exercise "$sub" "$name" "$devname" "$d"
+done < $IFACES
+
+# ------------------------------------------------------------- fuzz mode
+# The host's AFL shim feeds testcases through the device while the driver's
+# interfaces stay open and in use; the VM is restarted by the host when it
+# dies (KASAN/oops -> panic -> QEMU exits).
+if [ "$MODE" = fuzz ]; then
+    [ -n "$BOUND" ] || { r "FUZZ-FAILED driver not bound"; poweroff -f; }
+    if [ "$KSYMS" = 1 ]; then
+        awk '$2 ~ /^[tT]$/ && $4 ~ /^\[/ { print "VDEVGEN:KSYM " $1 " " $3 " " $4 }' /proc/kallsyms
+    fi
+    # load address of every module section: the host maps the modules' static
+    # block leaders (fuzz/leaders.py) to guest addresses with these. Kernel
+    # console output is held back meanwhile (it would split the lines; it
+    # stays in the log buffer and is not lost)
+    PRINTK=$(cut -f1 /proc/sys/kernel/printk 2>/dev/null)
+    echo 1 > /proc/sys/kernel/printk 2>/dev/null
+    for m in /sys/module/*/sections; do
+        mod=${m%/sections}; mod=${mod##*/}
+        for sec in "$m"/.*text* "$m"/.noinstr.text "$m"/.altinstr_replacement; do
+            [ -f "$sec" ] && echo "VDEVGEN:MODSEC $mod ${sec##*/} $(cat "$sec")"
+        done
+    done
+    # where the kernel image runs (built-in code in the coverage scope is
+    # indexed at its link address: this must match)
+    echo "VDEVGEN:KTEXT 0x$(awk '$3 == "_stext" {print $1; exit}' /proc/kallsyms)"
+    [ -n "$PRINTK" ] && echo "$PRINTK" > /proc/sys/kernel/printk 2>/dev/null
+    if [ "$FUZZLOOP" = 0 ]; then
+        # quiet guest: nothing in the guest may send or react on its own
+        # while a testcase runs (no addresses, ARP, IPv6/ND, multicast), so
+        # what the driver does depends on the device's data only
+        sysctl -qw net.ipv6.conf.all.disable_ipv6=1 net.ipv6.conf.default.disable_ipv6=1 2>/dev/null
+        while read -r sub name devname d; do
+            [ "$sub" = net ] || continue
+            sysctl -qw "net.ipv6.conf.$name.disable_ipv6=1" 2>/dev/null
+            ip addr flush dev "$name" 2>/dev/null
+            ip link set dev "$name" arp off multicast off 2>/dev/null
+            r "FUZZ-QUIET $name"
+        done < $IFACES
+    fi
+    r "FUZZ-READY module=$MODULE"
+    [ "$FUZZLOOP" = 0 ] && while true; do sleep 3600; done
+    while true; do
+        while read -r sub name devname d; do
+            [ "$devname" = "-" ] && devname=
+            exercise "$sub" "$name" "$devname" "$d" >/dev/null 2>&1
+        done < $IFACES
+        sleep 1
+    done
+fi
+
+# --------------------------------------------- which driver code ran (S6)
+if [ -n "$MODU" ]; then
+    # denominator for coverage: the module's traceable functions
+    if [ -s /tmp/ffuncs ]; then
+        sed 's/^/VDEVGEN:SYM /' /tmp/ffuncs
+    else
+        grep "\[$MODU\]" /proc/kallsyms | awk '$2 ~ /^[tT]$/ {print "VDEVGEN:SYM " $3}'
+    fi
+    if [ -d "$T/trace_stat" ]; then
+        echo 0 > $T/function_profile_enabled 2>/dev/null
+        cat $T/trace_stat/function* 2>/dev/null | \
+            awk '$2 ~ /^[0-9]+$/ && $1 != "Function" {h[$1]+=$2} END {for (f in h) print "VDEVGEN:HIT " f " " h[f]}'
+    fi
+fi
+
+r "DMESG-BEGIN"
+dmesg
+r "DMESG-END"
+r "DONE"
+
+if [ "$MODE" = shell ]; then
+    con=$(cat /sys/class/tty/console/active 2>/dev/null | awk '{print $NF}')
+    con=${con:-console}
+    echo
+    echo "vdevgen guest shell — driver: ${MODULE:-none}.  'poweroff -f' to stop the VM."
+    while true; do
+        setsid sh -c "exec /bin/sh -l <>/dev/$con >&0 2>&1"
+    done
+fi
+poweroff -f

@@ -1,0 +1,13 @@
+# vdevgen runtime dependencies (host side; everything else runs in Docker).
+# Pinned to the versions resolved and tested in this venv (Python 3.12).
+textual==8.2.8          # TUI framework
+rich==15.0.0            # terminal rendering (used by Textual and the CLI)
+pyte==0.8.2             # VT100/xterm emulator for the embedded terminal widget
+docker==7.2.0           # Docker Engine SDK
+ollama==0.6.5           # local LLM backend client
+Jinja2==3.1.6           # prompt templates
+pydantic==2.14.4        # config / run records
+typer==0.29.3           # CLI
+tree-sitter==0.27.0     # C parsing of driver sources
+tree-sitter-c==0.24.2
+filelock==4.3.2         # cross-process locks on the shared QEMU / kernel trees

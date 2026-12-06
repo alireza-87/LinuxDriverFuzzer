@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vdevgen"
+version = "0.1.0"
+description = "LLM-generated QEMU virtual devices for testing and fuzzing Linux drivers"
+requires-python = ">=3.12"
+dynamic = ["dependencies"]
+
+[project.scripts]
+vdevgen = "vdevgen.cli:app"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.dynamic]
+dependencies = { file = ["requirements.txt"] }
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"

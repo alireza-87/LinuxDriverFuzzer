@@ -1,0 +1,81 @@
+# Task
+
+Write a QEMU device model for the Linux driver **`{{ facts.module }}`** ({{ bus.title }} bus).
+
+The model will be compiled into QEMU {{ qemu_version }} and attached to a `{{ arch }}` `{{ machine }}`
+virtual machine running Linux {{ linux_version }} with
+`{{ device_cmdline }}`. The driver is then loaded as a module and must:
+
+1. find the device (match table) and **probe successfully**;
+2. expose its normal user interface{% if facts.subsystems %} (`{{ facts.subsystems | join("`, `") }}`){% endif %};
+3. **receive data from the device** through its real data path (interrupt handler, RX/read path),
+   when exercised from user space (interface brought up, device node read, sensor read, ...).
+
+The final purpose is **fuzzing the driver from the hardware side**, so the device model must keep
+the data the driver consumes separate from the protocol state, as described below.
+
+# Hard requirements
+
+- File name: `{{ filename }}`. QOM type name: exactly `"{{ type_name }}"` (define it as
+  `TYPE_{{ type_macro }}`). Parent type: `{{ bus.qemu_parent_type() }}`.
+- First include is `"qemu/osdep.h"`. Also include `"hw/vdevgen/fuzz.h"`.
+- QEMU {{ qemu_version }} API conventions (the reference device below compiles in this tree):
+  - `class_init` signature is `static void x_class_init(ObjectClass *klass, const void *data)`;
+  - register with `type_init()` + `type_register_static()`;
+  - `OBJECT_DECLARE_SIMPLE_TYPE()` for the state struct;
+  - MMIO/PIO via `MemoryRegionOps` + `memory_region_init_io()`;
+  - timers via `timer_new_ns(QEMU_CLOCK_VIRTUAL, cb, opaque)` + `timer_mod()`;
+  - logging via `qemu_log_mask(LOG_GUEST_ERROR | LOG_UNIMP, ...)`.
+- No migration/vmstate support is needed. Keep everything in this one file.
+- **Behave like the real chip** where the driver depends on it: identification/revision
+  registers, reset bits that self-clear, EEPROM/MAC/PHY/MDIO reads, link status, ready/busy
+  bits, interrupt status/mask/acknowledge semantics, descriptor ownership hand-over.
+  Read the driver's probe and open paths carefully: if it rejects certain revisions or
+  variants, emulate one it accepts.
+- **The device must produce data on its own.** Once the driver has enabled the device
+  (e.g. RX enabled, interrupts unmasked, device opened), deliver inbound data periodically with
+  a QEMU timer (every 10–100 ms of virtual time) — e.g. a NIC DMA-writes received frames into
+  the driver's RX buffers/descriptors and raises its RX interrupt; a sensor updates its sample
+  registers; an input device reports events; a serial device has RX bytes. Handle what the
+  driver sends to it (TX) sensibly: consume it, complete descriptors, raise TX-done interrupts.
+
+# Fuzz-source API (mandatory)
+
+Every value the driver can observe from the device must pass through this API, each call site
+with its own stable, descriptive point name (e.g. `"reg.ISR"`, `"rx.frame"`, `"rx.desc.status"`):
+
+```c
+{{ fuzz_header }}
+```
+
+- Use `VDEV_FUZZ_DATA` / `vdev_fuzz_buf(..., VDEV_FUZZ_PAYLOAD, ...)` for **data content**:
+  frame/packet bytes, sample values, event codes, bytes the driver reads as payload.
+- Use `VDEV_FUZZ_REG` / `vdev_fuzz_buf(..., VDEV_FUZZ_STRUCT, ...)` for **protocol state**:
+  register reads, status/ready bits, lengths, descriptor flags, IDs.
+- Compute the realistic value first, then pass it as the default; the call returns what the
+  driver should see. In normal runs it returns the default unchanged.
+- In particular: the MMIO/PIO read callback returns `VDEV_FUZZ_REG(...)` of the register value;
+  every DMA write of inbound data goes through `vdev_fuzz_buf` on a local buffer before
+  `pci_dma_write()` / `dma_memory_write()`.
+
+{% include bus.prompt_template %}
+
+# What the harness found in the driver (deterministic analysis)
+
+{% for line in facts.summary_lines() %}- {{ line }}
+{% endfor %}
+{% if facts.bars %}- BAR expressions used: {{ facts.bars | join(", ") }}
+{% endif %}
+{% if data_path %}- Data-path functions (must run during the test): {{ data_path | join(", ") }}
+{% endif %}
+
+# Driver source ({{ source_stats.mode }}{% if source_stats.mode == "reduced" %}: {{ source_stats.chars }} of {{ source_stats.original_chars }} chars, lowest-priority function bodies replaced by prototypes{% endif %})
+
+```c
+{{ driver_source }}
+```
+
+# Output
+
+Reply with at most 15 lines of notes (what you emulate and which driver paths you targeted),
+then exactly one ```c block containing the complete `{{ filename }}`.
