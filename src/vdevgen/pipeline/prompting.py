@@ -29,14 +29,16 @@ def fuzz_header() -> str:
 
 
 def render_initial(facts: DriverFacts, bus: BusPlugin, driver_source: str, source_stats: dict,
-                   arch: str, machine: str, template: str | None = None) -> tuple[str, str]:
+                   arch: str, machine: str, template: str | None = None,
+                   linux_version: str | None = None) -> tuple[str, str]:
     s = settings()
     type_name, macro, filename = type_names(facts.module)
     ctx = dict(
         facts=facts, bus=bus, arch=arch, machine=machine,
-        qemu_version=s.versions.qemu, linux_version=s.versions.linux,
+        qemu_version=s.versions.qemu, linux_version=linux_version or s.versions.linux,
         type_name=type_name, type_macro=macro, filename=filename,
-        device_cmdline=f"-device {type_name}",
+        device_cmdline=" ".join(bus.device_args(type_name, "", facts)),
+        kernel_args=bus.kernel_args(type_name, facts),
         fuzz_header=fuzz_header(),
         references=bus.reference_sources(qemu_src()),
         driver_source=driver_source, source_stats=source_stats,

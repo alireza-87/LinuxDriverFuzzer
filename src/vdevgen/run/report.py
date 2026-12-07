@@ -7,10 +7,23 @@ from pathlib import Path
 from pydantic import BaseModel, Field
 
 KERNEL_ISSUE_RE = re.compile(
-    r"(BUG: KASAN|BUG: unable to handle|general protection fault|Oops|kernel BUG at|"
+    r"(BUG: KASAN|BUG: unable to handle|NULL pointer dereference|general protection fault|Oops|kernel BUG at|"
     r"WARNING: CPU:|Call Trace:|Kernel panic|UBSAN:|BUG: sleeping function|"
     r"INFO: task .* blocked|watchdog: BUG: soft lockup|rcu: INFO)"
 )
+# the guest could not go on: these fail a device. The rest (KASAN, UBSAN,
+# WARN_ON, sleep-in-atomic...) are the driver's bugs: reported, but device
+# generation is not where they are judged (the fuzz kernel finds them)
+FATAL_ISSUE_RE = re.compile(
+    r"(BUG: unable to handle|NULL pointer dereference|general protection fault|Oops|kernel BUG at|Kernel panic|"
+    r"watchdog: BUG: soft lockup|VM timed out)"
+)
+
+
+def fatal_issues(issues: list[str]) -> list[str]:
+    return [i for i in issues if FATAL_ISSUE_RE.search(i)]
+
+
 PROBE_FAIL_RE = re.compile(r"probe .*failed with error (-?\d+)|probe of (\S+) failed with error (-?\d+)")
 
 
@@ -33,6 +46,10 @@ class GuestReport(BaseModel):
     ifaces: list[Iface] = Field(default_factory=list)
     lspci: list[str] = Field(default_factory=list)
     lsusb: list[str] = Field(default_factory=list)
+    usbdevs: list[dict] = Field(default_factory=list)
+    i2cdevs: list[dict] = Field(default_factory=list)   # I2CDEV: adapter, addr, name, ack
+    sdiodevs: list[dict] = Field(default_factory=list)  # SDIODEV: dev, vendor, device, class
+    mmclog: list[str] = Field(default_factory=list)     # kernel log lines of the SD/SDIO host   # USBDEV: dev, vendor, product, bcd, class, ..., ifaces
     net: list[dict[str, str]] = Field(default_factory=list)
     bt: list[dict[str, str]] = Field(default_factory=list)      # bluetooth HCI devices
     reads: list[dict[str, str]] = Field(default_factory=list)
@@ -114,6 +131,14 @@ def parse(serial: str) -> GuestReport:
             rep.lspci.append(rest)
         elif tag == "LSUSB":
             rep.lsusb.append(rest)
+        elif tag == "USBDEV":
+            rep.usbdevs.append(_kv(rest))
+        elif tag == "I2CDEV":
+            rep.i2cdevs.append(_kv(rest))
+        elif tag == "SDIODEV":
+            rep.sdiodevs.append(_kv(rest))
+        elif tag == "MMC":
+            rep.mmclog.append(rest.strip())
         elif tag == "NET":
             rep.net.append(_kv(rest))
         elif tag == "BT":

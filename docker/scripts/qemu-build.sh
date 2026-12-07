@@ -13,8 +13,17 @@ targets=${3:-x86_64-softmmu,aarch64-softmmu}
 
 # 1. overlay: copy support files (never touches hw/vdevgen/gen, which the
 #    orchestrator manages)
-rsync -a "$VDEVGEN_ROOT/qemu-support/" "$src/"
+rsync -a --exclude patches/ "$VDEVGEN_ROOT/qemu-support/" "$src/"
 mkdir -p "$src/hw/vdevgen/gen"
+# small patches to QEMU itself (e.g. SDIO cards on the SD bus); applied once
+for pf in "$VDEVGEN_ROOT"/qemu-support/patches/*.patch; do
+    [[ -f "$pf" ]] || continue
+    if patch -d "$src" -p1 -R --dry-run -s -f < "$pf" >/dev/null 2>&1; then
+        continue                                        # already applied
+    fi
+    log "applying $(basename "$pf")"
+    patch -d "$src" -p1 -N -s < "$pf" || die "$(basename "$pf") does not apply"
+done
 if ! grep -q "subdir('vdevgen')" "$src/hw/meson.build"; then
     log "hooking hw/vdevgen into hw/meson.build"
     echo "subdir('vdevgen')" >> "$src/hw/meson.build"

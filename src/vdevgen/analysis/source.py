@@ -35,8 +35,42 @@ _OBJ_M = re.compile(r"^\s*obj-(?:m|y|\$\(CONFIG_\w+\))\s*[:+]?=\s*(.+)$", re.M)
 _COMPOSITE = re.compile(r"^\s*([\w-]+)-(?:objs|y|m)\s*[:+]?=\s*(.+)$", re.M)
 
 
+_ASSIGN = re.compile(r"^[ \t]*([A-Za-z_]\w*)[ \t]*(:=|\?=|\+=|=)[ \t]*(.*?)[ \t]*$", re.M)
+_REF = re.compile(r"\$[({]([A-Za-z_]\w*)(?::([^=)}]*)=([^)}]*))?[)}]")
+
+
+def _expand_vars(text: str) -> str:
+    """Expand the Makefile's own simple variables, e.g. `NAME = foo`,
+    `obj-m := $(NAME).o`, `$(NAME)-objs := $(CFILES:.c=.o)`. Variables it
+    does not define (CURDIR, KERNELRELEASE, ...) are left as they are."""
+    vals: dict[str, str] = {}
+    for m in _ASSIGN.finditer(text):
+        k, op, v = m.groups()
+        if op == "+=":
+            vals[k] = (vals.get(k, "") + " " + v).strip()
+        elif op != "?=" or k not in vals:
+            vals[k] = v
+
+    def sub(m: re.Match) -> str:
+        if m.group(1) not in vals:
+            return m.group(0)
+        v = vals[m.group(1)]
+        if m.group(2) is not None:   # substitution reference $(VAR:a=b)
+            a, b = m.group(2), m.group(3)
+            v = " ".join(w[: -len(a)] + b if a and w.endswith(a) else w for w in v.split())
+        return v
+
+    for _ in range(5):
+        new = _REF.sub(sub, text)
+        if new == text:
+            break
+        text = new
+        vals = {k: _REF.sub(sub, v) for k, v in vals.items()}
+    return text
+
+
 def _parse_kbuild(text: str) -> tuple[list[str], dict[str, list[str]]]:
-    text = text.replace("\\\n", " ")
+    text = _expand_vars(text.replace("\\\n", " "))
     mods: list[str] = []
     for m in _OBJ_M.finditer(text):
         mods += [o[:-2] for o in m.group(1).split() if o.endswith(".o")]
@@ -57,7 +91,7 @@ def from_custom(project: Path, module: str | None = None) -> DriverSource:
         return DriverSource(kind=SourceKind.CUSTOM, module=module or project.stem, root=project.parent,
                             files=[project], headers=[], project=project)
     kb = next((project / n for n in ("Kbuild", "Makefile") if (project / n).is_file()), None)
-    cfiles = sorted(project.rglob("*.c"))
+    cfiles = sorted(p for p in project.rglob("*.c") if not p.name.endswith(".mod.c"))  # not build output
     if kb:
         mods, comps = _parse_kbuild(kb.read_text(errors="replace"))
         if mods:

@@ -26,15 +26,18 @@ class PathPicker(ModalScreen[Path | None]):
     PathPicker Horizontal { height: 3; align-horizontal: right; }
     """
 
-    def __init__(self, start: Path | None = None) -> None:
+    def __init__(self, start: Path | None = None,
+                 title: str = "Select the driver project folder (with Kbuild/Makefile) or a single .c file") -> None:
         super().__init__()
-        self.start = start or Path.home()
-        self.selected: Path = self.start
+        # the tree always starts at / (any folder reachable); `start` is the
+        # preselected path (the field's current value)
+        self.selected: Path = start or Path("/")
+        self.title_text = title
 
     def compose(self) -> ComposeResult:
         with Vertical():
-            yield Label("Select the driver project folder (with Kbuild/Makefile) or a single .c file")
-            yield DirectoryTree(str(self.start), id="tree")
+            yield Label(self.title_text)
+            yield DirectoryTree("/", id="tree")
             yield Label(str(self.selected), id="sel")
             with Horizontal():
                 yield Button("Use this", variant="primary", id="use")
@@ -103,7 +106,7 @@ class RunsScreen(ModalScreen[str | None]):
 class FuzzOptions(ModalScreen[dict | None]):
     """Options of a new fuzz campaign: coverage scope (the driver, all loaded
     modules, any kernel source directories = subsystems, built in or
-    modules), fuzz mode, snapshots, exercise loop."""
+    modules), fuzz mode, snapshots, exercise loop, time limit."""
 
     BINDINGS = [Binding("escape", "dismiss(None)", "Cancel")]
     DEFAULT_CSS = """
@@ -115,6 +118,8 @@ class FuzzOptions(ModalScreen[dict | None]):
     FuzzOptions #base { height: 4; }
     FuzzOptions #dirs { height: 1fr; }
     FuzzOptions #scope { height: auto; color: $text-muted; }
+    FuzzOptions #time { width: 48; }
+    FuzzOptions #time_hint { color: $text-muted; }
     FuzzOptions #buttons { height: 3; align-horizontal: right; }
     """
 
@@ -139,6 +144,10 @@ class FuzzOptions(ModalScreen[dict | None]):
                 yield Label("exercise loop")
                 yield Select([("auto", "auto"), ("on", "on"), ("off", "off")], value="auto",
                              allow_blank=False, id="exercise")
+            with Horizontal(classes="row"):
+                yield Label("time limit")
+                yield Input(placeholder="empty = until stopped · e.g. 30m, 8h, 2d, 1h30m", id="time")
+                yield Label("", id="time_hint")
             yield Label("Coverage (what AFL gets feedback from):")
             yield SelectionList[str](
                 (f"driver module ({self.module})", "driver", True),
@@ -160,7 +169,9 @@ class FuzzOptions(ModalScreen[dict | None]):
     def _load(self) -> None:
         from ..fuzz import kscope
         try:
-            idx = kscope.ensure_index(self.arch, log=lambda m: self.app.call_from_thread(self._status, m))
+            from ..build import ktree
+            idx = kscope.ensure_index(self.arch, log=lambda m: self.app.call_from_thread(self._status, m),
+                                      tree=ktree.for_run(self.run_dir, self.arch).as_flavor("fuzz"))
             entries = kscope.catalog(idx)
         except Exception as e:      # no kernel build: modules only
             self.app.call_from_thread(self._status, f"kernel directories unavailable: {e}")
@@ -198,6 +209,16 @@ class FuzzOptions(ModalScreen[dict | None]):
         self.chosen = (self.chosen - set(self.shown)) | sel
         self._show_scope()
 
+    @on(Input.Changed, "#time")
+    def _time_changed(self, ev: Input.Changed) -> None:
+        from ..fuzz.campaign import format_duration, parse_duration
+        try:
+            hint = f"AFL stops after {format_duration(parse_duration(ev.value))} of fuzzing" \
+                if ev.value.strip() else "runs until you press Stop"
+        except ValueError:
+            hint = "[red]not a duration[/]"
+        self.query_one("#time_hint", Label).update(hint)
+
     @on(SelectionList.SelectedChanged, "#base")
     def _base_changed(self) -> None:
         self._show_scope()
@@ -218,8 +239,15 @@ class FuzzOptions(ModalScreen[dict | None]):
         if not scope:
             self.notify("select at least one thing to cover", severity="warning")
             return
+        from ..fuzz.campaign import parse_duration
+        try:
+            max_seconds = parse_duration(self.query_one("#time", Input).value)
+        except ValueError as e:
+            self.notify(str(e), severity="warning")
+            return
         ex = self.query_one("#exercise", Select).value
         self.dismiss({
+            "max_seconds": max_seconds,
             "scope": scope,
             "mode": "all" if self.query_one("#m_all", RadioButton).value else "payload",
             "snapshot": self.query_one("#snapshot", Switch).value,

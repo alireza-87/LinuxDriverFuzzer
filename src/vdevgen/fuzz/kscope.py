@@ -23,19 +23,22 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .. import dockerenv
-from ..config import linux_build, linux_src, paths
+from ..build.ktree import KernelTree, default
+from ..config import paths
 
 INDEX_VERSION = 2   # = fuzz/kindex.py VERSION
 
 
-def index_dir(arch: str) -> Path:
-    return linux_build(arch) / "vdevgen-kindex"
+def index_dir(arch: str, tree: KernelTree | None = None) -> Path:
+    return (tree or default(arch, "fuzz")).build / "vdevgen-kindex"
 
 
-def load_index(arch: str) -> dict | None:
-    """the cached index, if it matches the current vmlinux"""
-    f = index_dir(arch) / "kindex.json"
-    vm = linux_build(arch) / "vmlinux"
+def load_index(arch: str, tree: KernelTree | None = None) -> dict | None:
+    """the cached index, if it matches the current vmlinux (of `tree`, default
+    the shared kernel; a run's tree: build.ktree.for_run)"""
+    t = tree or default(arch, "fuzz")
+    f = index_dir(arch, t) / "kindex.json"
+    vm = t.build / "vmlinux"
     if not f.is_file() or not vm.is_file():
         return None
     idx = json.loads(f.read_text())
@@ -45,20 +48,21 @@ def load_index(arch: str) -> dict | None:
     return idx
 
 
-def ensure_index(arch: str, log=print) -> dict:
-    idx = load_index(arch)
+def ensure_index(arch: str, log=print, tree: KernelTree | None = None) -> dict:
+    t = tree or default(arch, "fuzz")
+    idx = load_index(arch, t)
     if idx is not None:
         return idx
-    vm = linux_build(arch) / "vmlinux"
+    vm = t.build / "vmlinux"
     if not vm.is_file():
         raise RuntimeError(f"no {vm}: build the kernel first")
     log("indexing the kernel image by source directory (once per kernel build, ~2 min)")
     p = paths()
-    r = dockerenv.run(["python3", f"{p.C_ROOT}/fuzz/kindex.py", p.to_container(linux_build(arch)),
-                       p.to_container(linux_src()), p.to_container(index_dir(arch))], timeout=3600)
+    r = dockerenv.run(["python3", f"{p.C_ROOT}/fuzz/kindex.py", p.to_container(t.build),
+                       p.to_container(t.src), p.to_container(index_dir(arch, t))], timeout=3600)
     if not r.ok:
         raise RuntimeError("kernel index failed:\n" + r.output[-2000:])
-    idx = load_index(arch)
+    idx = load_index(arch, t)
     if idx is None:
         raise RuntimeError("kernel index: written but does not match vmlinux")
     return idx
@@ -143,13 +147,14 @@ def resolve(text: str, driver: str, initrd_modules: list[str], idx: dict | None)
     return s
 
 
-def write_kernel_tables(camp_dir: Path, arch: str, idx: dict, scope: Scope) -> int:
+def write_kernel_tables(camp_dir: Path, arch: str, idx: dict, scope: Scope,
+                        tree: KernelTree | None = None) -> int:
     """kranges.txt (instrumented ranges), kleaders.bin (u64 candidate block
     starts) and kernel-scope.json for the plugin and the manager; returns the
     number of block starts"""
     lo = idx["text"]["lo"]
     lead = array("I")
-    lead.frombytes((index_dir(arch) / "kleaders.bin").read_bytes())
+    lead.frombytes((index_dir(arch, tree) / "kleaders.bin").read_bytes())
     ranges: list[list[int]] = []
     starts: list[int] = []
     for a, size, _, _ in sorted(scope.kernel_funcs):
@@ -168,10 +173,10 @@ def write_kernel_tables(camp_dir: Path, arch: str, idx: dict, scope: Scope) -> i
     return len(starts)
 
 
-def kernel_text_sha1(kimage: Path) -> str:
+def kernel_text_sha1(kimage: Path, tree: KernelTree | None = None) -> str:
     """SHA-1 of .text of a kernel image (bzImage), to check it against the index"""
     p = paths()
-    src = p.to_container(linux_src())
+    src = p.to_container((tree or default("x86_64", "fuzz")).src)
     cmd = (f"t=$(mktemp -d); bash {src}/scripts/extract-vmlinux {p.to_container(kimage)} > $t/v 2>/dev/null && "
            f"objcopy -O binary --only-section=.text $t/v $t/t && sha1sum $t/t | cut -c1-40; rm -rf $t")
     r = dockerenv.run(["bash", "-c", cmd], timeout=600)

@@ -118,7 +118,7 @@ def test_kernel_tables(tmp_path, monkeypatch):
     kd = tmp_path / "kidx"
     kd.mkdir()
     (kd / "kleaders.bin").write_bytes(array("I", [0x0, 0x10, 0x100, 0x150, 0x200, 0x300]).tobytes())
-    monkeypatch.setattr(kscope, "index_dir", lambda arch: kd)
+    monkeypatch.setattr(kscope, "index_dir", lambda arch, tree=None: kd)
     s = kscope.resolve("net/core", "x", [], idx)
     n = kscope.write_kernel_tables(tmp_path, "x86_64", idx, s)
     assert n == 4
@@ -127,3 +127,18 @@ def test_kernel_tables(tmp_path, monkeypatch):
     starts.frombytes((tmp_path / "kleaders.bin").read_bytes())
     assert list(starts) == [0x1000, 0x1010, 0x1100, 0x1150]
     assert kscope.map_size(10) == 1 << 16 and kscope.map_size(100000) == 1 << 19
+
+
+def test_parse_duration():
+    import pytest
+    from vdevgen.fuzz.campaign import format_duration, parse_duration
+    assert parse_duration("") == 0 and parse_duration(None) == 0 and parse_duration("0") == 0
+    assert parse_duration("3600") == 3600 and parse_duration("90s") == 90
+    assert parse_duration("30m") == 1800 and parse_duration("8h") == 28800
+    assert parse_duration("2d") == 172800 and parse_duration("1h30m") == 5400
+    assert parse_duration(" 1H 30M ") == 5400
+    for bad in ("abc", "1x", "h1", "1h-", "-5"):
+        with pytest.raises(ValueError):
+            parse_duration(bad)
+    assert format_duration(0) == "until stopped" and format_duration(5400) == "1h30m"
+    assert format_duration(90061) == "1d1h1m1s"

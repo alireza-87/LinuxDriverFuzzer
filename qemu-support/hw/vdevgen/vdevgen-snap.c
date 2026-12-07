@@ -45,6 +45,7 @@
 #include "hw/ssi/ssi.h"
 #include "hw/isa/isa.h"
 #include "hw/usb/usb.h"
+#include "hw/vdevgen/sdio.h"
 #include "migration/vmstate.h"
 #include "migration/qemu-file.h"
 #include "migration/savevm.h"
@@ -161,6 +162,8 @@ static size_t known_base_size(const char *type)
         { TYPE_SSI_PERIPHERAL, sizeof(SSIPeripheral) },
         { TYPE_ISA_DEVICE, sizeof(ISADevice) },
         { TYPE_USB_DEVICE, sizeof(USBDevice) },
+        /* the SDIO core's protocol state is plain data: saved with the device */
+        { TYPE_VDEV_SDIO, sizeof(DeviceState) },
         { TYPE_DEVICE, sizeof(DeviceState) },
     };
 
@@ -185,6 +188,10 @@ typedef struct GenDev {
      * address, SSI chip select. SysBus/ISA parents hold wiring only. */
     const VMStateDescription *parent_vmsd;
     const char *parent_name;
+    /* the PCI controller the device's bus hangs off, when that controller's
+     * own VMState lacks its PCI state (sdhci-pci uses the plain SDHCI
+     * VMState: without this its BAR stays unmapped after a restore) */
+    PCIDevice *host_pci;
 } GenDev;
 
 static GenDev gen_devs[MAX_GEN_DEVS];
@@ -274,6 +281,17 @@ static int find_gen_dev(Object *obj, void *opaque)
     } else if (&vmstate_ssi_peripheral && object_dynamic_cast(obj, TYPE_SSI_PERIPHERAL)) {
         d->parent_vmsd = &vmstate_ssi_peripheral;
         d->parent_name = "SSI";
+    } else if (object_dynamic_cast(obj, TYPE_VDEV_SDIO)) {
+        BusState *bus = qdev_get_parent_bus(DEVICE(obj));
+        d->parent_name = "SDIO card core (saved with the device's fields)";
+        if (bus && bus->parent && object_dynamic_cast(OBJECT(bus->parent), TYPE_PCI_DEVICE)) {
+            DeviceClass *hc = DEVICE_GET_CLASS(bus->parent);
+            if (!hc->vmsd || !strstr(hc->vmsd->name, "pci")) {
+                d->host_pci = PCI_DEVICE(bus->parent);
+                d->parent_name = "SDIO card core (saved with the device's fields) + "
+                                 "host controller's PCI state";
+            }
+        }
     }
     d->saved = g_malloc(d->size - d->base);
     fprintf(stderr, "vdevgen-snap: device %s: %zu bytes of own state (%d embedded objects skipped), "
@@ -420,6 +438,10 @@ static GByteArray *save_to_buffer(bool platform)
             if (d->pci && msix_present(PCI_DEVICE(d->obj))) {
                 msix_save(PCI_DEVICE(d->obj), f);
             }
+            if (d->host_pci && vmstate_save_state(f, &vmstate_pci_device, d->host_pci, NULL, &err) < 0) {
+                error_report_err(err);
+                exit(1);
+            }
         }
     }
     qemu_fflush(f);
@@ -513,6 +535,11 @@ static void snap_restore(void)
         }
         if (d->pci && msix_present(PCI_DEVICE(d->obj))) {
             msix_load(PCI_DEVICE(d->obj), f);
+        }
+        if (d->host_pci &&
+            vmstate_load_state(f, &vmstate_pci_device, d->host_pci, vmstate_pci_device.version_id, &err) < 0) {
+            error_report_err(err);
+            exit(1);
         }
     }
     qemu_fclose(f);

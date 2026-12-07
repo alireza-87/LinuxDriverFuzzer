@@ -100,6 +100,7 @@ env.bak/
 venv.bak/
 core.*
 runs/
+benchmarks/
 
 ### vdevgen ###
 # downloads, sources, builds, caches (tens of GB; recreated by `vdevgen setup`)

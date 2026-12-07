@@ -29,11 +29,11 @@ from pathlib import Path
 
 from .. import dockerenv
 from . import kscope
-from ..build import kernel, qemu
+from ..build import kernel, ktree, qemu
 from ..config import paths, qemu_src, rootfs_build
 from ..pipeline.models import RunRecord
 from ..pipeline.prompting import type_names
-from ..run.vm import ARCHES, VMSpec, run_verify
+from ..run.vm import ARCHES, VMSpec, best_device, run_verify
 
 FUZZ_BUILD = "build/fuzz"            # under work/: plugin + shim (shared)
 
@@ -231,6 +231,34 @@ def format_duration(sec: int) -> str:
     return "".join(out)
 
 
+def fuzz_kernel(run_dir: Path, rec: RunRecord, arch: str, log) -> tuple[ktree.KernelTree, Path, Path]:
+    """(tree, kernel image, initrd) the campaign boots: the fuzz flavor of the
+    run's kernel tree (KASAN, KCOV...), with the driver built against it.
+
+    Device generation boots the gen kernel (no bug detectors); a module built
+    for it must not be loaded into the fuzz kernel, so the driver, its
+    modules and the initrd are built again here, in <run>/fuzz-kernel (an
+    incremental build when the fuzz kernel is already built). Runs made
+    before the split already booted a fuzz-flavor kernel: they are used as
+    they are."""
+    from ..pipeline.runner import prepare_kernel, resolve_driver
+    tree = ktree.for_run(run_dir, arch)
+    if tree.flavor == "fuzz":
+        kimage = next((run_dir / "kernel").glob("*Image*"), None) or kernel.image(arch, tree)
+        return tree, kimage, run_dir / "initrd.img"
+    ft = tree.as_flavor("fuzz")
+    out = run_dir / "fuzz-kernel"
+    out.mkdir(exist_ok=True)
+    log(f"building the fuzz kernel ({ft.build.name}: KASAN, KCOV) and the driver against it; "
+        f"the first build of this kernel takes a while (log: {out}/kernel-build.log)")
+    src = resolve_driver(rec.config.driver)
+    fw = run_dir / "firmware"
+    kimage = prepare_kernel(arch, src, ft, work=out, kdir=out, initrd=out / "initrd.img",
+                            fw_dir=fw if fw.is_dir() else None, log=log,
+                            rebuild_tree=True)     # incremental: never a stale fuzz kernel (no re-copy)
+    return ft, kimage, out / "initrd.img"
+
+
 def prepare(run_dir: Path, name: str | None = None, mode: str = "payload", window_ms: int = 20,
             starve_ms: int = 200,
             timeout_ms: int = 2000, exercise: bool | None = None, memory: str = "1G", extra_ranges: str = "",
@@ -275,18 +303,18 @@ def prepare(run_dir: Path, name: str | None = None, mode: str = "payload", windo
             raise RuntimeError("QEMU build failed:\n" + b.output[-3000:])
         qemu_bin = qemu.snapshot_binary(ARCHES[arch].qemu_binary, d)
 
-    log("composing the campaign initrd (run modules + current rootfs + agent)")
+    tree, kimage, run_initrd = fuzz_kernel(run_dir, rec, arch, log)
+
+    log("composing the campaign initrd (fuzz kernel modules + current rootfs + agent)")
     initrd = d / "initrd.img"
-    r = dockerenv.script("fuzz-initrd.sh", p.to_container(run_dir / "initrd.img"),
+    r = dockerenv.script("fuzz-initrd.sh", p.to_container(run_initrd),
                          p.to_container(rootfs_build(arch) / "images" / "rootfs.cpio.gz"),
                          p.to_container(p.agent), p.to_container(initrd))
     if not r.ok:
         raise RuntimeError("initrd failed:\n" + r.output[-2000:])
 
-    prof = ARCHES[arch]
-    kimage = next((run_dir / "kernel").glob("*Image*"), None) or kernel.image(arch)
     base = VMSpec(arch=arch, kernel=kimage, initrd=initrd, qemu_bin=qemu_bin,
-                  module=module, device_args=json.loads((best / "device_args.json").read_text()),
+                  module=module, device_args=best_device(best)[0], device_append=best_device(best)[1],
                   memory=memory, smp=1)
 
     log("computing static basic-block leaders of the initrd's modules")
@@ -297,20 +325,20 @@ def prepare(run_dir: Path, name: str | None = None, mode: str = "payload", windo
     mods = json.loads((d / "leaders.json").read_text())["modules"]
     items = [i.strip().strip("/") for i in (scope or "driver").split(",") if i.strip()]
     plain = {"driver", "modules"} | {m.replace("-", "_") for m in mods}
-    idx = kscope.ensure_index(arch, log) if any(i.replace("-", "_") not in plain for i in items) else None
+    idx = kscope.ensure_index(arch, log, tree) if any(i.replace("-", "_") not in plain for i in items) else None
     sc = kscope.resolve(scope, module, list(mods), idx)
     for f in ("kranges.txt", "kleaders.bin", "kernel-scope.json"):
         (d / f).unlink(missing_ok=True)
     kblocks = 0
     if sc.kernel:
         log("checking that the campaign kernel is the indexed kernel build")
-        sha = kscope.kernel_text_sha1(kimage)
+        sha = kscope.kernel_text_sha1(kimage, tree)
         if sha != idx["text"]["sha1"]:
             raise RuntimeError(
                 f"coverage scope {', '.join(sc.dirs)}: the run's kernel ({kimage}) is not the current "
                 f"kernel build (its code differs), so built-in kernel addresses are unknown; "
                 f"replay the run with the current kernel, or limit the scope to modules")
-        kblocks = kscope.write_kernel_tables(d, arch, idx, sc)
+        kblocks = kscope.write_kernel_tables(d, arch, idx, sc, tree)
     mod_blocks = sum(len(sec["leaders"]) for m, secs in mods.items()
                      if sc.all_modules or m in sc.modules or m in sc.dir_modules for sec in secs.values())
     afl_map = kscope.map_size(kblocks + mod_blocks)

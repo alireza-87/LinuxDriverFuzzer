@@ -39,6 +39,7 @@ class VMSpec:
     module: str | None = None
     mode: str = "verify"            # verify | shell | fuzz
     device_args: list[str] = field(default_factory=list)
+    device_append: str = ""            # kernel parameters the device needs (bus.kernel_args)
     memory: str = "1G"
     smp: int = 2
     settle_s: int = 2
@@ -67,6 +68,8 @@ class VMSpec:
             parts.append("quiet")
         if self.module:
             parts.append(f"vdevgen.module={self.module}")
+        if self.device_append:
+            parts.append(self.device_append)
         if self.extra_append:
             parts.append(self.extra_append)
         return " ".join(parts)
@@ -125,3 +128,11 @@ def device_properties(qemu_bin: Path | None, arch: str, type_name: str) -> str:
             else p.to_container(qemu_build() / prof.qemu_binary))
     r = dockerenv.run([qemu, "-machine", prof.machine.split(",")[0], "-device", f"{type_name},help"], timeout=60)
     return r.output
+
+
+def best_device(best: Path) -> tuple[list[str], str]:
+    """(QEMU device arguments, kernel parameters) a run's best device boots with"""
+    import json
+    args = json.loads((best / "device_args.json").read_text())
+    f = best / "device_append.txt"
+    return args, (f.read_text().strip() if f.is_file() else "")

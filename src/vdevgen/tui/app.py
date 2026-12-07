@@ -1,8 +1,9 @@
 """vdevgen TUI.
 
-Left: pick a driver (kernel tree or custom project), an LLM backend + model
-and options; start/cancel a run and watch its stages.
-Right: tabs — Log, and once a run has a bootable device, Console (guest serial
+Left: pick a driver (kernel tree or custom project), or many drivers for a
+benchmark, an LLM backend + model and options; start/cancel a run (or a
+benchmark) and watch its stages.
+Right: tabs — Log, Benchmark (progress and report), and once a run has a bootable device, Console (guest serial
 shell), GDB (kernel debugger attached to QEMU's gdbstub) and Monitor (QEMU
 monitor), each an embedded terminal.
 """
@@ -17,9 +18,11 @@ from textual import on, work
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
-from textual.widgets import (Button, Collapsible, DataTable, Footer, Header, Input, Label, OptionList,
-                             RadioButton, RadioSet, RichLog, Select, Static, Switch, TabbedContent, TabPane)
+from textual.widgets import (Button, Collapsible, DataTable, Footer, Header, Input, Label, Markdown, OptionList,
+                             RadioButton, RadioSet, RichLog, Select, SelectionList, Static, Switch, TabbedContent,
+                             TabPane)
 from textual.widgets.option_list import Option
+from textual.widgets.selection_list import Selection
 from rich.text import Text
 
 from ..config import paths, settings
@@ -28,9 +31,19 @@ from .screens import FuzzOptions, PathPicker, RunsScreen
 from .widgets.terminal import TerminalPane
 
 STAGE_ROWS = ["analyze", "driver", "llm", *[s.name for s in Stage if s != Stage.NONE]]
-BUSES = [("all buses", ""), ("PCI", "pci"), ("USB", "usb"), ("I2C", "i2c"), ("SPI", "spi"), ("platform", "platform")]
+BUSES = [("all buses", ""), ("PCI", "pci"), ("USB", "usb"), ("I2C", "i2c"), ("SDIO", "sdio"), ("SPI", "spi"), ("platform", "platform")]
 STATUS_MARK = {"ok": "[green]✓ ok[/]", "fail": "[red]✗ fail[/]", "running": "[yellow]… running[/]",
                "cancelled": "[dim]■ cancelled[/]", "": ""}
+
+
+def _picker_start(value: str) -> Path:
+    """the browser's preselected path: the field's value if it exists, else /"""
+    p = Path(value.strip()).expanduser() if value.strip() else None
+    if p and p.is_dir():
+        return p
+    if p and p.exists():
+        return p
+    return Path("/")
 
 
 class VdevgenApp(App):
@@ -47,7 +60,22 @@ class VdevgenApp(App):
     #drv_search { width: 1fr; }
     #drv_bus { width: 18; }
     #custom_path { width: 1fr; }
+    #custom_ksrc, #custom_fw, #bench_fw { width: 1fr; }
+    #ksrc_row { height: auto; }
     #custom { display: none; height: auto; }
+    #bench { display: none; height: auto; }
+    #bench_folder_box { display: none; height: auto; }
+    #bench_kernel_box { height: auto; }
+    .brow { height: auto; }
+    #bench_search, #bench_dir, #bench_ksrc { width: 1fr; }
+    #bench_bus { width: 18; }
+    #bench_list, #bench_dirlist { height: 12; }
+    #bench_count { color: $text-muted; height: auto; }
+    #bench_top { height: auto; }
+    #bench_pick { width: 1fr; }
+    #bench_table { height: 1fr; min-height: 8; }
+    #bench_summary { height: auto; padding: 0 1; }
+    #bench_report_box { height: 2fr; border-top: solid $panel; }
     #intree { height: auto; }
     #drv_info { color: $text-muted; height: auto; }
     #stages { height: 11; }
@@ -78,7 +106,13 @@ class VdevgenApp(App):
         self.session = None
         self.pipeline = None
         self.campaign = None          # running fuzz campaign (vdevgen.fuzz.campaign.Campaign)
+        self.campaign_limit = 0       # its time limit in seconds (0 = until stopped)
         self.fuzz_preparing = False
+        self.bench_index = []             # kernel drivers offered for a benchmark (shared or custom tree)
+        self.bench_index_root: str | None = None
+        self.bench_selected: dict = {}    # key -> KernelDriver: survives search/bus changes
+        self._bench_shown: dict = {}
+        self.bench_name: str | None = None
 
     # ------------------------------------------------------------- layout
     def compose(self) -> ComposeResult:
@@ -109,6 +143,14 @@ class VdevgenApp(App):
             with TabbedContent(id="tabs"):
                 with TabPane("Log", id="tab_log"):
                     yield RichLog(id="log", wrap=True, markup=False, highlight=False, max_lines=20000)
+                with TabPane("Benchmark", id="tab_bench"):
+                    with Horizontal(id="bench_top"):
+                        yield Select([], prompt="benchmarks…", id="bench_pick")
+                        yield Button("Resume", id="bench_resume", disabled=True)
+                    yield Static("start a benchmark (Driver → Benchmark), or pick one above", id="bench_summary")
+                    yield DataTable(id="bench_table", cursor_type="row")
+                    with VerticalScroll(id="bench_report_box"):
+                        yield Markdown("", id="bench_report")
         yield Footer()
 
     def _compose_driver(self, s) -> ComposeResult:
@@ -116,6 +158,7 @@ class VdevgenApp(App):
         with RadioSet(id="src_kind"):
             yield RadioButton(f"Linux {s.versions.linux} kernel tree", value=True, id="k_intree")
             yield RadioButton("Custom driver project", id="k_custom")
+            yield RadioButton("Benchmark: many drivers", id="k_bench")
         with Vertical(id="intree"):
             with Horizontal(id="search_row"):
                 yield Input(placeholder="search module / path / CONFIG_", id="drv_search")
@@ -126,7 +169,48 @@ class VdevgenApp(App):
                 yield Input(placeholder="project folder or .c file", id="custom_path")
                 yield Button("Browse…", id="browse")
             yield Input(placeholder="module name (optional, from Kbuild)", id="custom_module")
+            with Horizontal(id="ksrc_row"):
+                yield Input(placeholder=f"kernel source tree (optional; default: the shared Linux "
+                                        f"{settings().versions.linux})", id="custom_ksrc")
+                yield Button("Browse…", id="browse_ksrc")
+            with Horizontal(id="fw_row", classes="brow"):
+                yield Input(placeholder="firmware folder(s), comma-separated (optional; files the driver "
+                                        "names are also looked for next to the project)", id="custom_fw")
+                yield Button("Browse…", id="browse_custom_fw")
+        yield from self._compose_bench(s)
         yield Static("loading kernel driver index…", id="drv_info")
+
+    def _compose_bench(self, s) -> ComposeResult:
+        """benchmark mode: many drivers, one LLM configuration (the LLM panel below)"""
+        with Vertical(id="bench"):
+            yield Select([("Kernel-tree drivers", "kernel"),
+                          ("Folder of driver projects (one per subfolder)", "folder")],
+                         value="kernel", allow_blank=False, id="bench_src")
+            with Horizontal(classes="brow"):
+                yield Input(placeholder=f"kernel source tree (optional; default: the shared Linux "
+                                        f"{s.versions.linux})", id="bench_ksrc")
+                yield Button("Browse…", id="browse_bench_ksrc")
+            with Horizontal(classes="brow"):
+                yield Input(placeholder="firmware folder(s) for every driver, comma-separated (optional)",
+                            id="bench_fw")
+                yield Button("Browse…", id="browse_bench_fw")
+            with Vertical(id="bench_kernel_box"):
+                with Horizontal(classes="brow"):
+                    yield Input(placeholder="search module / path / CONFIG_", id="bench_search")
+                    yield Select(BUSES, value="", allow_blank=False, id="bench_bus")
+                yield SelectionList(id="bench_list")
+                with Horizontal(classes="brow"):
+                    yield Button("Select shown", id="bench_all")
+                    yield Button("Clear all", id="bench_none")
+                    yield Button("Load tree", id="bench_load",
+                                 tooltip="list the drivers of the kernel source tree above")
+            with Vertical(id="bench_folder_box"):
+                with Horizontal(classes="brow"):
+                    yield Input(placeholder="folder with one driver project per subfolder", id="bench_dir")
+                    yield Button("Browse…", id="browse_bench_dir")
+                yield SelectionList(id="bench_dirlist")
+            yield Input(placeholder="benchmark name (optional)", id="bench_name")
+            yield Static("", id="bench_count")
 
     def _compose_llm(self, s) -> ComposeResult:
         yield Static("LLM", classes="section")
@@ -179,6 +263,7 @@ class VdevgenApp(App):
             t.add_row(r, "", "", key=r)
         self.load_index()
         self.load_models("claude")
+        self.refresh_bench_pick()
         self.query_one("#drv_search", Input).focus()
 
     def log_line(self, text: str) -> None:
@@ -235,17 +320,53 @@ class VdevgenApp(App):
 
     @on(RadioSet.Changed, "#src_kind")
     def _kind_changed(self, ev: RadioSet.Changed) -> None:
-        custom = ev.pressed.id == "k_custom"
-        self.query_one("#intree").display = not custom
-        self.query_one("#custom").display = custom
+        kind = ev.pressed.id
+        self.query_one("#intree").display = kind == "k_intree"
+        self.query_one("#custom").display = kind == "k_custom"
+        self.query_one("#bench").display = kind == "k_bench"
+        if kind == "k_bench":
+            if not self.bench_index and self.index:
+                self.bench_index = self.index
+                self.refresh_bench_list()
+            self.update_bench_count()
 
     @on(Button.Pressed, "#browse")
     def _browse(self) -> None:
         def done(p: Path | None) -> None:
             if p:
                 self.query_one("#custom_path", Input).value = str(p)
-        start = Path(self.query_one("#custom_path", Input).value or Path.home()).expanduser()
-        self.push_screen(PathPicker(start if start.is_dir() else Path.home()), done)
+        self.push_screen(PathPicker(_picker_start(self.query_one("#custom_path", Input).value)), done)
+
+    @on(Button.Pressed, "#browse_ksrc")
+    def _browse_ksrc(self) -> None:
+        def done(p: Path | None) -> None:
+            if p:
+                self.query_one("#custom_ksrc", Input).value = str(p if p.is_dir() else p.parent)
+        self.push_screen(PathPicker(_picker_start(self.query_one("#custom_ksrc", Input).value),
+                                    title="Select the kernel source tree folder (with its top-level Makefile)"), done)
+
+    @on(Button.Pressed, "#browse_custom_fw")
+    @on(Button.Pressed, "#browse_bench_fw")
+    def _browse_fw(self, event: Button.Pressed) -> None:
+        inp = self.query_one("#" + event.button.id.removeprefix("browse_"), Input)
+
+        def done(p: Path | None) -> None:
+            if p:
+                d = str(p if p.is_dir() else p.parent)
+                have = [x.strip() for x in inp.value.split(",") if x.strip()]
+                inp.value = ", ".join(have if d in have else have + [d])
+        self.push_screen(PathPicker(_picker_start(inp.value.split(",")[-1].strip()),
+                                    title="Select a folder of firmware files (installed into /lib/firmware)"), done)
+
+    def firmware_dirs(self, input_id: str) -> list[str]:
+        out = []
+        for x in self.query_one(f"#{input_id}", Input).value.split(","):
+            if x.strip():
+                d = Path(x.strip()).expanduser().resolve()
+                if not d.is_dir():
+                    raise ValueError(f"firmware: no folder {d}")
+                out.append(str(d))
+        return out
 
     def driver_spec(self):
         from ..pipeline.models import DriverSpec
@@ -254,7 +375,13 @@ class VdevgenApp(App):
             if not path or not Path(path).expanduser().exists():
                 raise ValueError("choose an existing custom driver folder or .c file")
             mod = self.query_one("#custom_module", Input).value.strip() or None
-            return DriverSpec(kind="custom", path=str(Path(path).expanduser().resolve()), module=mod)
+            ks = self.query_one("#custom_ksrc", Input).value.strip() or None
+            if ks:
+                from ..build import ktree
+                ks = str(Path(ks).expanduser().resolve())
+                ktree.source_version(Path(ks))      # ValueError: not a kernel tree
+            return DriverSpec(kind="custom", path=str(Path(path).expanduser().resolve()), module=mod,
+                              kernel_src=ks, firmware=self.firmware_dirs("custom_fw"))
         d = self.selected_driver
         if d is None:
             raise ValueError("pick a kernel driver from the list")
@@ -316,12 +443,24 @@ class VdevgenApp(App):
         from ..config import linux_src
         from ..pipeline.runner import resolve_driver
         try:
-            facts = analyze(resolve_driver(spec), linux_src())
+            facts = analyze(resolve_driver(spec), Path(spec.kernel_src) if spec.kernel_src else linux_src())
         except Exception as e:
             self.call_from_thread(self.notify, f"analysis failed: {e}", severity="error")
             return
         lines = ["── analysis ──", *facts.summary_lines(),
                  f"data-path functions: {', '.join(facts.data_path_functions()[:20])}"]
+        try:
+            from ..buses import registry as buses
+            from ..pipeline.runner import driver_warnings, firmware_lines, firmware_plan
+            src = resolve_driver(spec)
+            plan = firmware_plan(src, spec)
+            lines += firmware_lines(plan)
+            ws = driver_warnings(src, plan)
+            if facts.bus in buses.PLUGINS:
+                ws = buses.get(facts.bus).warnings(facts) + ws
+            lines += [f"WARNING: {w}" for w in ws]
+        except Exception:
+            pass
         for l in lines:
             self.call_from_thread(self.log_line, l)
         self.call_from_thread(self.query_one("#drv_info", Static).update, "\n".join(facts.summary_lines()[:4]))
@@ -330,10 +469,11 @@ class VdevgenApp(App):
     def action_start(self) -> None:
         if self.running:
             return
-        from ..pipeline.models import RunConfig
+        from ..pipeline.models import DriverSpec, RunConfig
         s = settings()
         try:
-            spec = self.driver_spec()
+            # a benchmark takes the same LLM options; its drivers come from the benchmark panel
+            spec = self.driver_spec() if not self.bench_mode() else DriverSpec(kind="intree", module="-")
             backend = str(self.query_one("#backend", Select).value)
             cfg = RunConfig(
                 driver=spec, backend=backend, model=self.chosen_model(), options=self.backend_options(backend),
@@ -343,6 +483,10 @@ class VdevgenApp(App):
                 require_fuzz_hooks=s.run.require_fuzz_hooks, vm_timeout_s=s.run.vm_timeout_s)
         except ValueError as e:
             self.notify(str(e), severity="warning")
+            return
+        if self.bench_mode():
+            self.reset_stages()
+            self.start_bench(cfg)
             return
         self.reset_stages()
         self.running = True
@@ -417,6 +561,360 @@ class VdevgenApp(App):
             self.cancel_event.set()
             kill_children()   # a running claude call stops now; VM/builds stop after the current step
             self.notify("cancelling…")
+
+    # ---------------------------------------------------------- benchmark
+    def bench_mode(self) -> bool:
+        return self.query_one("#k_bench", RadioButton).value
+
+    @on(Select.Changed, "#bench_src")
+    def _bench_src_changed(self, ev: Select.Changed) -> None:
+        folder = ev.value == "folder"
+        self.query_one("#bench_kernel_box").display = not folder
+        self.query_one("#bench_folder_box").display = folder
+        self.update_bench_count()
+
+    def refresh_bench_list(self) -> None:
+        from ..analysis import kernel_index
+        q = self.query_one("#bench_search", Input).value
+        bus = self.query_one("#bench_bus", Select).value or None
+        res = kernel_index.search(self.bench_index, q, bus, limit=500)
+        sl = self.query_one("#bench_list", SelectionList)
+        sl.clear_options()
+        shown: dict = {}
+        opts = []
+        for d in res:
+            if d.key in shown:
+                continue
+            shown[d.key] = d
+            opts.append(Selection(Text(f"{d.module:<20} {d.bus:<8} {d.rel_dir}", no_wrap=True, overflow="ellipsis"),
+                                  d.key, d.key in self.bench_selected))
+        self._bench_shown = shown
+        sl.add_options(opts)
+        self.update_bench_count()
+
+    @on(Input.Changed, "#bench_search")
+    @on(Select.Changed, "#bench_bus")
+    def _bench_search_changed(self) -> None:
+        self.refresh_bench_list()
+
+    @on(SelectionList.SelectedChanged, "#bench_list")
+    def _bench_list_changed(self) -> None:
+        # only the shown drivers change: a selection survives search/bus changes
+        sel = set(self.query_one("#bench_list", SelectionList).selected)
+        for k, d in self._bench_shown.items():
+            if k in sel:
+                self.bench_selected[k] = d
+            else:
+                self.bench_selected.pop(k, None)
+        self.update_bench_count()
+
+    @on(SelectionList.SelectedChanged, "#bench_dirlist")
+    def _bench_dirlist_changed(self) -> None:
+        self.update_bench_count()
+
+    @on(Button.Pressed, "#bench_all")
+    def _bench_all(self) -> None:
+        self.query_one("#bench_list", SelectionList).select_all()
+
+    @on(Button.Pressed, "#bench_none")
+    def _bench_none(self) -> None:
+        self.bench_selected.clear()
+        self.query_one("#bench_list", SelectionList).deselect_all()
+        self.update_bench_count()
+
+    @on(Button.Pressed, "#browse_bench_ksrc")
+    def _browse_bench_ksrc(self) -> None:
+        def done(p: Path | None) -> None:
+            if p:
+                self.query_one("#bench_ksrc", Input).value = str(p if p.is_dir() else p.parent)
+                if self.query_one("#bench_src", Select).value == "kernel":
+                    self._bench_load()
+        self.push_screen(PathPicker(_picker_start(self.query_one("#bench_ksrc", Input).value),
+                                    title="Select the kernel source tree folder (with its top-level Makefile)"), done)
+
+    @on(Button.Pressed, "#bench_load")
+    @on(Input.Submitted, "#bench_ksrc")
+    def _bench_load(self) -> None:
+        ks = self.query_one("#bench_ksrc", Input).value.strip()
+        if not ks:
+            self.bench_index, self.bench_index_root = self.index, None
+            self.bench_selected.clear()
+            self.refresh_bench_list()
+            return
+        from ..build import ktree
+        try:
+            root = Path(ks).expanduser().resolve()
+            ver = ktree.source_version(root)
+        except (OSError, ValueError) as e:
+            self.notify(str(e), severity="warning")
+            return
+        self.query_one("#bench_count", Static).update(f"indexing the drivers of {root} (Linux {ver})…")
+        self.bench_index_worker(str(root))
+
+    @work(thread=True, exclusive=True, group="bench_index")
+    def bench_index_worker(self, root: str) -> None:
+        from ..analysis import kernel_index
+        try:
+            idx = kernel_index.load_index(root=Path(root))
+        except Exception as e:
+            self.call_from_thread(self.notify, f"indexing {root} failed: {e}", severity="error")
+            return
+        self.call_from_thread(self._bench_index_ready, root, idx)
+
+    def _bench_index_ready(self, root: str, idx) -> None:
+        self.bench_index, self.bench_index_root = idx, root
+        self.bench_selected.clear()          # keys of another tree
+        self.refresh_bench_list()
+        self.notify(f"{len(idx)} drivers in {root}")
+
+    @on(Button.Pressed, "#browse_bench_dir")
+    def _browse_bench_dir(self) -> None:
+        def done(p: Path | None) -> None:
+            if p:
+                self.query_one("#bench_dir", Input).value = str(p if p.is_dir() else p.parent)
+                self._bench_dir_scan()
+        self.push_screen(PathPicker(_picker_start(self.query_one("#bench_dir", Input).value),
+                                    title="Select the folder whose subfolders are driver projects"), done)
+
+    @on(Input.Submitted, "#bench_dir")
+    def _bench_dir_scan(self) -> None:
+        from ..bench import suite
+        folder = Path(self.query_one("#bench_dir", Input).value.strip()).expanduser()
+        sl = self.query_one("#bench_dirlist", SelectionList)
+        sl.clear_options()
+        if not folder.is_dir():
+            self.notify(f"no folder {folder}", severity="warning")
+            self.update_bench_count()
+            return
+        projects = suite.projects_in(folder)
+        sl.add_options([Selection(p.name + ("" if p.is_dir() else "  (.c)"), str(p), True) for p in projects])
+        if not projects:
+            self.notify(f"{folder}: no driver projects (subfolders with Kbuild/Makefile/.c, or .c files)",
+                        severity="warning")
+        self.update_bench_count()
+
+    def bench_drivers(self) -> tuple[str, list, str | None, str | None]:
+        """(source, BenchDriver list, folder, kernel_src) from the benchmark panel"""
+        from ..bench import suite
+        from ..pipeline.models import DriverSpec
+        ks = self.query_one("#bench_ksrc", Input).value.strip() or None
+        if ks:
+            from ..build import ktree
+            ks = str(Path(ks).expanduser().resolve())
+            ktree.source_version(Path(ks))          # ValueError: not a kernel tree
+        fw = self.firmware_dirs("bench_fw")
+        if self.query_one("#bench_src", Select).value == "folder":
+            folder = self.query_one("#bench_dir", Input).value.strip()
+            sel = self.query_one("#bench_dirlist", SelectionList).selected
+            drivers = [suite.BenchDriver(key=p, label=Path(p).name if Path(p).is_dir() else Path(p).stem,
+                                         spec=DriverSpec(kind="custom", path=p, kernel_src=ks, firmware=fw))
+                       for p in sel]
+            return "folder", drivers, str(Path(folder).expanduser().resolve()) if folder else None, ks
+        if ks and self.bench_index_root != ks:
+            raise ValueError("press Load tree to list the drivers of that kernel tree first")
+        drivers = suite.drivers_from_index(list(self.bench_selected.values()), ks)
+        for d in drivers:
+            d.spec.firmware = list(fw)
+        return "kernel", drivers, None, ks
+
+    def update_bench_count(self) -> None:
+        try:
+            if self.query_one("#bench_src", Select).value == "folder":
+                n = len(self.query_one("#bench_dirlist", SelectionList).selected)
+            else:
+                n = len(self.bench_selected)
+            iters = self.query_one("#iterations", Input).value or str(settings().run.max_iterations)
+            target = self.query_one("#target", Select).value
+        except Exception:
+            return
+        self.query_one("#bench_count", Static).update(
+            f"{n} drivers selected × up to {iters} LLM iterations each (target {target}; LLM below)")
+
+    @on(Input.Changed, "#iterations")
+    @on(Select.Changed, "#target")
+    def _bench_llm_changed(self) -> None:
+        self.update_bench_count()
+
+    def start_bench(self, cfg) -> None:
+        """cfg: the RunConfig the LLM panel gives (its driver is ignored)"""
+        from datetime import datetime
+        from ..bench import suite
+        try:
+            source, drivers, folder, ks = self.bench_drivers()
+        except ValueError as e:
+            self.notify(str(e), severity="warning")
+            return
+        if not drivers:
+            self.notify("select at least one driver for the benchmark", severity="warning")
+            return
+        label = self.query_one("#bench_name", Input).value.strip()
+        name = suite.new_name(label or f"{cfg.backend}-{cfg.model.rsplit('/', 1)[-1]}")
+        spec = suite.BenchSpec(name=name, created=datetime.now(), source=source, folder=folder, kernel_src=ks,
+                               backend=cfg.backend, model=cfg.model, options=cfg.options, arch=cfg.arch,
+                               max_iterations=cfg.max_iterations, target_stage=cfg.target_stage,
+                               source_budget_tokens=cfg.source_budget_tokens,
+                               require_fuzz_hooks=cfg.require_fuzz_hooks, vm_timeout_s=cfg.vm_timeout_s,
+                               drivers=drivers)
+        suite.save_spec(spec)
+        self._bench_begin(name)
+
+    def _bench_begin(self, name: str) -> None:
+        from ..bench import suite
+        spec, results = suite.load_spec(name), suite.load_results(name)
+        self.bench_name = name
+        self.running = True
+        self.cancel_event = threading.Event()
+        self.query_one("#start", Button).disabled = True
+        self.query_one("#cancel", Button).disabled = False
+        self.query_one("#bench_resume", Button).disabled = True
+        self.query_one("#tabs", TabbedContent).active = "tab_bench"
+        self._bench_fill_table(spec, results)
+        self.query_one("#bench_report", Markdown).update("")
+        self.log_line(f"── benchmark {name}: {len(spec.drivers)} drivers with {spec.backend}:{spec.model} ──")
+        self.refresh_bench_pick(select=name)
+        self.bench_worker(name, self.cancel_event)
+
+    def _bench_fill_table(self, spec, results) -> None:
+        t = self.query_one("#bench_table", DataTable)
+        t.clear(columns=True)
+        for col in ("driver", "bus", "outcome", "best stage", "iters", "working at", "time", "run"):
+            t.add_column(col, key=col)
+        for d in spec.drivers:
+            r = results.get(d.key)
+            t.add_row(*self._bench_cells(d.label, r), key=d.key)
+        self._bench_summary(spec, results)
+
+    @staticmethod
+    def _bench_cells(label: str, r) -> list:
+        if r is None:
+            return [label, "", "[dim]pending[/]", "", "", "", "", ""]
+        color = {"working": "green", "failed": "red", "not_eligible": "yellow"}.get(r.outcome, "magenta")
+        secs = int(r.seconds)
+        return [label, r.bus, f"[{color}]{r.outcome}[/]", r.best_stage_name if r.run_id else "",
+                str(r.iterations or ""), str(r.success_iteration or ""),
+                f"{secs // 60}m{secs % 60:02d}s" if secs else "", r.run_id or ""]
+
+    def _bench_summary(self, spec, results) -> None:
+        from ..bench import suite
+        c = suite.counts(spec, results)
+        rate = suite.success_rate(c)
+        self.query_one("#bench_summary", Static).update(
+            f"[b]{spec.name}[/]  {spec.backend}:{spec.model}  —  "
+            f"[green]working {c['working']}[/] / attempted {c['working'] + c['failed']}"
+            + (f" ([b]{rate:.0%}[/])" if rate is not None else "")
+            + f"  · failed {c['failed']} · not eligible {c['not_eligible']} · error {c['error']}"
+            f" · cancelled {c['cancelled']} · pending {c['pending']}")
+
+    @work(thread=True, group="bench")
+    def bench_worker(self, name: str, cancel: threading.Event) -> None:
+        from ..bench import suite
+
+        def ev(kind: str, data: dict) -> None:
+            if kind == "pipeline":
+                self.pipeline = data["pipeline"]      # recorded as cancelled if the TUI quits
+                return
+            self.call_from_thread(self.bench_event, kind, data)
+        try:
+            suite.run(name, on_event=ev, cancel=cancel)
+        except Exception as e:
+            self.call_from_thread(self.notify, f"benchmark stopped: {e}", severity="error", timeout=15)
+            self.call_from_thread(self.log_line, f"benchmark stopped: {e}")
+        self.call_from_thread(self.bench_finished, name)
+
+    def bench_event(self, kind: str, data: dict) -> None:
+        from ..bench import suite
+        if kind == "driver_started":
+            self.reset_stages()
+            self.log_line(f"── [{data['i']}/{data['n']}] {data['label']} ──")
+            t = self.query_one("#bench_table", DataTable)
+            try:
+                t.update_cell(data["key"], "outcome", "[yellow]running…[/]")
+                t.move_cursor(row=t.get_row_index(data["key"]))
+            except Exception:
+                pass
+        elif kind == "driver_done":
+            r = data["result"]
+            t = self.query_one("#bench_table", DataTable)
+            for col, v in zip(("driver", "bus", "outcome", "best stage", "iters", "working at", "time", "run"),
+                              self._bench_cells(r.label, r)):
+                try:
+                    t.update_cell(r.key, col, v)
+                except Exception:
+                    pass
+            self.log_line(f"{r.label}: {r.outcome}" + (f" — {r.reason}" if r.reason else ""))
+            self._bench_summary(suite.load_spec(self.bench_name), suite.load_results(self.bench_name))
+        elif kind == "bench_done":
+            pass
+        else:
+            self.pipeline_event(kind, data)
+
+    def bench_finished(self, name: str) -> None:
+        from ..bench import suite
+        self.running = False
+        self.pipeline = None
+        self.query_one("#start", Button).disabled = False
+        self.query_one("#cancel", Button).disabled = True
+        spec, results = suite.load_spec(name), suite.load_results(name)
+        self._bench_summary(spec, results)
+        self.show_bench_report(name)
+        c = suite.counts(spec, results)
+        self.query_one("#bench_resume", Button).disabled = not (c["pending"] or c["cancelled"] or c["error"])
+        rate = suite.success_rate(c)
+        self.notify(f"benchmark {name}: {c['working']} working of {c['working'] + c['failed']} attempted"
+                    + (f" ({rate:.0%})" if rate is not None else "") + f"; report in benchmarks/{name}/report.md",
+                    timeout=15)
+        self.update_session_buttons()
+
+    def show_bench_report(self, name: str) -> None:
+        from ..bench import report
+        try:
+            p = report.write(name)
+            self.query_one("#bench_report", Markdown).update(p.read_text())
+        except Exception as e:
+            self.query_one("#bench_report", Markdown).update(f"report failed: {e}")
+
+    def refresh_bench_pick(self, select: str | None = None) -> None:
+        from ..bench import suite
+        names = suite.list_benches()
+        pick = self.query_one("#bench_pick", Select)
+        with pick.prevent(Select.Changed):
+            pick.set_options([(n, n) for n in names])
+            if select in names:
+                pick.value = select
+
+    @on(Select.Changed, "#bench_pick")
+    def _bench_picked(self, ev: Select.Changed) -> None:
+        from ..bench import suite
+        if ev.value is Select.BLANK or not ev.value or self.running:
+            return
+        name = str(ev.value)
+        try:
+            spec, results = suite.load_spec(name), suite.load_results(name)
+        except Exception as e:
+            self.notify(str(e), severity="error")
+            return
+        self.bench_name = name
+        self._bench_fill_table(spec, results)
+        self.show_bench_report(name)
+        c = suite.counts(spec, results)
+        self.query_one("#bench_resume", Button).disabled = not (c["pending"] or c["cancelled"] or c["error"])
+
+    @on(Button.Pressed, "#bench_resume")
+    def _bench_resume(self) -> None:
+        if self.running or not self.bench_name:
+            return
+        self._bench_begin(self.bench_name)
+
+    @on(DataTable.RowSelected, "#bench_table")
+    def _bench_row(self, ev: DataTable.RowSelected) -> None:
+        # a driver's run becomes the current run: Launch VM / Fuzz work on it
+        if self.running:
+            return
+        run_id = str(self.query_one("#bench_table", DataTable).get_cell(ev.row_key, "run") or "")
+        if run_id and (paths().runs / run_id).is_dir():
+            self.current_run = paths().runs / run_id
+            self.query_one("#run_info", Static).update(f"selected run {run_id}")
+            self.update_session_buttons()
 
     # ----------------------------------------------------------- sessions
     @on(Button.Pressed, "#runs")
@@ -499,8 +997,10 @@ class VdevgenApp(App):
             self.fuzz_preparing = True
             self.update_session_buttons()
             self.query_one("#tabs", TabbedContent).active = "tab_log"
+            from ..fuzz.campaign import format_duration
             self.log_line(f"── fuzz campaign for {run_dir.name}: scope {opts['scope']}, mode {opts['mode']}, "
-                          f"snapshots {'on' if opts['snapshot'] else 'off'} ──")
+                          f"snapshots {'on' if opts['snapshot'] else 'off'}, "
+                          f"time {format_duration(opts.get('max_seconds', 0))} ──")
             self.fuzz_prepare_worker(run_dir, opts)
 
         self.push_screen(FuzzOptions(run_dir, module, rec.config.arch), chosen)
@@ -510,7 +1010,7 @@ class VdevgenApp(App):
         from ..fuzz.campaign import prepare
         try:
             camp = prepare(run_dir, scope=opts["scope"], mode=opts["mode"], snapshot=opts["snapshot"],
-                           exercise=opts["exercise"],
+                           exercise=opts["exercise"], max_seconds=opts.get("max_seconds", 0),
                            log=lambda m: self.call_from_thread(self.log_line, "fuzz: " + m))
             camp.stop()
         except Exception as e:
@@ -526,6 +1026,7 @@ class VdevgenApp(App):
             self.update_session_buttons()
             return
         self.campaign = camp
+        self.campaign_limit = camp.config().get("max_seconds", 0)
         self.update_session_buttons()
         self.query_one("#fuzz_info", Static).update(f"campaign {camp.name}")
         self.notify("Fuzz VM booting under TCG (a few minutes), then AFL++ starts in the Fuzz tab.")
@@ -547,6 +1048,14 @@ class VdevgenApp(App):
             parts.append(f"restarts {mgr['restarts']}")
         if mgr.get("vm_crashes"):
             parts.append(f"vm crashes {mgr['vm_crashes']}")
+        limit = self.campaign_limit
+        if limit:
+            from ..fuzz.campaign import format_duration
+            try:        # this session (run_time adds up earlier sessions of a resumed campaign)
+                done = int(afl.get("last_update", 0)) - int(afl.get("start_time", 0))
+            except ValueError:
+                done = 0
+            parts.append(f"time {format_duration(done) if done else '0s'} / {format_duration(limit)}")
         self.query_one("#fuzz_info", Static).update(" · ".join(parts) or f"campaign {self.campaign.name}")
 
     @on(Button.Pressed, "#fuzz_stop")

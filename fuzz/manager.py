@@ -52,6 +52,20 @@ CRASH_RE = re.compile(r"(BUG: KASAN|BUG: |KASAN:|UBSAN:|general protection fault
                       r"list_add corruption|list_del corruption|refcount_t:)")
 
 
+# lines that follow a report (not its cause) or never panic by themselves
+# (might_sleep only taints, even with panic_on_warn)
+_NOT_CAUSE = re.compile(r"Kernel panic|Oops:|BUG: sleeping function|in_atomic\(\)")
+
+
+def crash_cause(lines: list[str], hits: list[str]) -> str:
+    """the report that made the guest panic: the last crash report before
+    the "Kernel panic" line (earlier non-fatal reports, e.g. a might_sleep
+    splat printed first, do not name the crash)"""
+    end = next((i for i, l in enumerate(lines) if "Kernel panic" in l), len(lines))
+    cands = [l for l in lines[:end] if CRASH_RE.search(l) and not _NOT_CAUSE.search(l)]
+    return cands[-1] if cands else hits[0]
+
+
 class Ctl(ctypes.Structure):
     """Mirror of VdevgenFuzzCtl (without the data array)."""
     _fields_ = [("magic", ctypes.c_uint32), ("version", ctypes.c_uint32),
@@ -292,7 +306,7 @@ class Manager:
         hits = [l for l in lines if CRASH_RE.search(l)]
         rc = self.proc.returncode if self.proc else None
         if hits:
-            title = re.sub(r"^\[\s*[\d.]+\]\s*", "", hits[0]).strip()[:160]
+            title = re.sub(r"^\[\s*[\d.]+\]\s*", "", crash_cause(lines, hits)).strip()[:160]
         elif restored:
             title = "guest reset/shutdown during a testcase (no crash message)"
         elif rc is not None and rc < 0:

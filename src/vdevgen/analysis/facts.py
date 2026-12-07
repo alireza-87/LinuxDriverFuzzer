@@ -69,6 +69,7 @@ class DriverFacts(BaseModel):
     bus_scores: dict[str, int] = Field(default_factory=dict)
     driver_struct_name: str | None = None
     ids: list[DeviceId] = Field(default_factory=list)
+    bus_info: dict = Field(default_factory=dict)    # bus-specific (e.g. I2C name/address)
     subsystems: list[str] = Field(default_factory=list)
     hw_access: dict[str, int] = Field(default_factory=dict)
     bars: list[str] = Field(default_factory=list)
@@ -90,6 +91,8 @@ class DriverFacts(BaseModel):
             out.append(f"probe: {self.probe}")
         if self.irq_handlers:
             out.append(f"irq handlers: {', '.join(self.irq_handlers)}")
+        if self.bus_info:
+            out.append(f"{self.bus} attach: " + ", ".join(f"{k}={v}" for k, v in self.bus_info.items()))
         return out
 
 
@@ -112,7 +115,7 @@ def analyze(src: DriverSource, linux_src: Path) -> DriverFacts:
 
     # symbol resolution: driver-local #defines first, then the kernel's id headers
     extra = []
-    for hdr in ("include/linux/pci_ids.h", "include/uapi/linux/pci_regs.h"):
+    for hdr in (registry.get(bus).id_headers if bus else registry.get("pci").id_headers):
         hp = linux_src / hdr
         if hp.is_file():
             extra.append(hp.read_text(errors="replace"))
@@ -120,6 +123,7 @@ def analyze(src: DriverSource, linux_src: Path) -> DriverFacts:
 
     if bus:
         facts.ids = registry.get(bus).extract_ids(allt, defines)
+        facts.bus_info = registry.get(bus).extract_info(allt, defines)
 
     facts.subsystems = [s for s, pat in SUBSYSTEM_PATTERNS.items() if re.search(pat, allt)]
     facts.hw_access = {k: len(re.findall(p, allt)) for k, p in HW_ACCESS.items()}

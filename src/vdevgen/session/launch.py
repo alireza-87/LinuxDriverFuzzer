@@ -11,10 +11,10 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .. import dockerenv
-from ..build import kernel
-from ..config import linux_build, paths
+from ..build import kernel, ktree
+from ..config import paths
 from ..pipeline.models import RunRecord
-from ..run.vm import ARCHES, GDB_PORT, MONITOR_SOCK, VMSpec
+from ..run.vm import ARCHES, GDB_PORT, MONITOR_SOCK, VMSpec, best_device
 
 
 @dataclass
@@ -29,7 +29,7 @@ class Session:
 
     def gdb_argv(self) -> list[str]:
         p = paths()
-        kb = linux_build(self.spec.arch)
+        kb = ktree.for_run(self.run_dir, self.spec.arch).build
         cmds = [
             "gdb-multiarch", "-q",
             "-iex", "set auto-load safe-path /",
@@ -56,11 +56,11 @@ def session_for_run(run_dir: Path, gdb: bool = True) -> Session:
     if not (best / "device_args.json").is_file():
         raise RuntimeError("this run has no bootable device yet (no iteration reached S2)")
     prof = ARCHES[arch]
-    kimage = next((run_dir / "kernel").glob("*Image*"), None) or kernel.image(arch)
+    kimage = next((run_dir / "kernel").glob("*Image*"), None) or kernel.image(arch, ktree.for_run(run_dir, arch))
     spec = VMSpec(arch=arch, kernel=kimage, initrd=run_dir / "initrd.img",
                   qemu_bin=best / prof.qemu_binary,
                   module=rec.config.driver.module or module_of(run_dir),
-                  mode="shell", device_args=json.loads((best / "device_args.json").read_text()),
+                  mode="shell", device_args=best_device(best)[0], device_append=best_device(best)[1],
                   fuzz_trace=run_dir / "session-fuzz-trace.txt", gdb=gdb, monitor=True)
     name = "vdevgen-vm-" + rec.id[-40:].replace(".", "-").replace(":", "-")
     return Session(run_dir=run_dir, container=name, spec=spec)

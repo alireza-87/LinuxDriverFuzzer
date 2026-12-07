@@ -1,0 +1,54 @@
+--- a/hw/sd/sdhci.c	2026-12-06 14:08:59.011332034 -0700
++++ b/hw/sd/sdhci.c	2026-12-06 14:08:59.065736765 -0700
+@@ -227,6 +227,43 @@
+     return pending;
+ }
+ 
++/*
++ * vdevgen: SDIO card interrupt. The card pulls DAT[1] low (get_dat_lines);
++ * while Card Interrupt is enabled, its status bit follows that level.
++ */
++static bool sdhci_vdevgen_sdio_card(SDHCIState *s)
++{
++    BusChild *kid = QTAILQ_FIRST(&s->sdbus.qbus.children);
++
++    return kid && object_dynamic_cast(OBJECT(kid->child), "vdevgen-sdio-card");
++}
++
++static void sdhci_vdevgen_update_cardint(SDHCIState *s)
++{
++    if (!sdhci_vdevgen_sdio_card(s)) {
++        return;
++    }
++    if ((s->norintstsen & SDHC_NISEN_CARDINT) &&
++        !(sdbus_get_dat_lines(&s->sdbus) & 0x2)) {
++        s->norintsts |= SDHC_NIS_CARDINT;
++    } else {
++        s->norintsts &= ~SDHC_NIS_CARDINT;
++    }
++}
++
++void sdhci_vdevgen_card_irq(BusState *bus);
++void sdhci_vdevgen_card_irq(BusState *bus)
++{
++    SDHCIState *s;
++
++    if (!object_dynamic_cast(OBJECT(bus), TYPE_SDHCI_BUS)) {
++        return;
++    }
++    s = container_of(SD_BUS(bus), SDHCIState, sdbus);
++    sdhci_vdevgen_update_cardint(s);
++    sdhci_update_irq(s);
++}
++
+ static void sdhci_raise_insertion_irq(void *opaque)
+ {
+     SDHCIState *s = (SDHCIState *)opaque;
+@@ -1327,6 +1364,7 @@
+             s->norintsts |= SDHC_NIS_INSERT;
+             s->pending_insert_state = false;
+         }
++        sdhci_vdevgen_update_cardint(s);
+         sdhci_update_irq(s);
+         break;
+     case SDHC_NORINTSIGEN:

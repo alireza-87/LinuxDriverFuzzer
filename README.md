@@ -95,7 +95,70 @@ pytest -q tests                    # units + TUI smoke; the e2e tests need Docke
    - *Linux kernel tree*: search the index of about 8,000 drivers by name, path or `CONFIG_`,
      and filter by bus.
    - *Custom driver project*: a folder with `Kbuild`/`Makefile` (`obj-m`), or a single `.c`
-     file. It is built out-of-tree against the same kernel.
+     file. A copy is built out-of-tree against the run's kernel:
+     - first with Kbuild (`make -C <kernel build> M=<copy> modules`: the Makefile's
+       `obj-m` part);
+     - if that fails, with the project's own Makefile (default target). `KERNEL_SRC`, `KSRC`,
+       `KDIR`, `KERNELDIR` and similar variables point at the kernel source; `O=` points at
+       the build. This makes flags the Makefile adds there (such as `-I$(KERNEL_SRC)/...`)
+       take effect.
+
+     Every `.ko` it builds goes into the run's initrd (`/lib/modules/<rel>/extra`, then
+     `depmod`), and a module with the same name as an in-tree one replaces it. The agent loads
+     it with `modprobe` for every check, console and fuzz campaign of the run. A source
+     change needs a new run.
+   - *Kernel source* (optional, custom drivers only; CLI `--kernel-src`/`-k`): the driver's
+     own Linux tree, such as another version or a vendor kernel. vdevgen never writes to
+     that tree:
+     - it copies the tree to `work/src/linux-custom/<name>-<version>-<hash>` and cleans the
+       copy;
+     - it builds the copy out-of-tree in `work/build/linux-custom/…`, starting from the
+       tree's own `.config` plus the vdevgen fragments (ftrace, debug info, the host
+       controllers), in two flavors (see *Two kernels* below);
+     - the run boots the generation kernel, and its consoles and GDB use it too; fuzz
+       campaigns (including built-in kernel scope) use the fuzz kernel of the same tree.
+
+     The guest's user space (busybox, glibc, pciutils) is built for current Linux. If the
+     tree gives syscall numbers of current Linux to syscalls of its own (vendor hooks; the
+     PS4 tree uses 436-439, which are `close_range` … `faccessat2` today), glibc would call
+     those hooks by accident. vdevgen compares the tree's syscall table with current Linux
+     and runs the guest's user space under a seccomp filter (`rootfs/agent/enosys.c`) that
+     returns ENOSYS for those numbers. glibc then falls back to the older calls, as on any
+     older kernel, and the kernel and its syscalls stay unchanged. The run log lists the
+     numbers, and the guest reports `VDEVGEN:ENOSYS`.
+
+     The first build takes a while; later runs are incremental. If the tree changes, the
+     next run picks it up, and if its `.config` changes, the build config is regenerated.
+     Validated: Linux 5.4.213 builds with the builder's GCC 14, and `btsdio` reaches S6
+     and fuzzes on it.
+   - *Prebuilt `.ko`*: used only when the driver does not build and the project already has
+     a `.ko` whose vermagic matches the run kernel's release, with a warning. A matching
+     vermagic does not make a module safe to load: vdevgen's kernel config changes structure
+     layouts, and a prebuilt module's code has no KASAN checks. Fixing the build is the
+     better path. A `.ko` for another kernel is never loaded; the error names its vermagic
+     and suggests `--kernel-src`.
+   - *Firmware*: a driver that loads firmware (`request_firmware`, `MODULE_FIRMWARE`) gets
+     the files in the guest's `/lib/firmware`:
+     - the file names the driver's source mentions are looked for next to a custom driver
+       project (the project and its parent folder, a bounded search). The folder where a
+       file is found is installed whole, because drivers often pick the name at run time
+       (chip revision). Turn the search off with `--no-firmware-search`;
+     - `--firmware DIR` (repeatable; TUI: the firmware field, also in benchmark mode) installs
+       a folder as it is.
+
+     `vdevgen analyze` lists what will be installed and from where, and warns about names
+     that were not found. A name the driver asks for that the guest still lacks is told to
+     the LLM. If probe stops on missing firmware and the device can't change that (no
+     firmware found at all, or the same result twice), the run stops early with status
+     `blocked` instead of spending its iterations. In a benchmark that counts as not
+     eligible, with its tokens. Firmware removes that wall, but the device must still model
+     the firmware download handshake.
+   - *Benchmark: many drivers*: tick any number of kernel-tree drivers (search and bus filter;
+     the selection survives both; **Select shown**, **Clear all**), optionally from another
+     kernel source tree (**Load tree** lists its drivers), or pick a folder whose subfolders
+     are driver projects. **Start ▶** then runs the benchmark with the LLM settings below; the
+     **Benchmark** tab shows progress per driver and the final report, and lists earlier
+     benchmarks (**Resume** continues an interrupted one). See [Benchmark](#benchmark).
 2. **LLM.**
    - *Claude Code CLI*: pick from the model list, or type any model name.
    - *Ollama*: the list is whatever `ollama list` returns.
@@ -112,8 +175,8 @@ pytest -q tests                    # units + TUI smoke; the e2e tests need Docke
    - **Monitor**: the QEMU monitor (`info qtree`, `info pci`, `info mtree`).
 
 5. **Fuzz ⚡** (F9) fuzzes the selected run's driver through its device: a dialog picks the
-   coverage scope (driver, modules, kernel subsystems), mode and snapshots, then AFL++'s
-   screen opens in the **Fuzz** tab (see [Device-side fuzzing](#device-side-fuzzing)).
+   coverage scope (driver, modules, kernel subsystems), mode, snapshots and a time limit
+   (empty = until stopped), then AFL++'s screen opens in the **Fuzz** tab (see [Device-side fuzzing](#device-side-fuzzing)).
    Quitting the TUI stops the campaign; `vdevgen fuzz <run-id> --name N` resumes it.
 
    **Ctrl+]** moves focus from a terminal back to the TUI. **Ctrl+Q** quits.
@@ -127,7 +190,12 @@ vdevgen models                              # models per backend
 vdevgen run -m r6040 -b claude --model opus -n 6
 vdevgen run -m r6040 -b ollama --model qwen3.8:27b-gpu -o num_ctx=65536 -o think=true
 vdevgen run -p ~/src/mydriver -b claude --model sonnet   # custom driver
-vdevgen runs                                # benchmark table
+vdevgen run -p ~/src/mydriver -k ~/src/vendor-linux -b claude --model sonnet   # ... with its own kernel tree
+vdevgen run -p ~/src/mydriver -F ~/src/mydriver-fw -b claude --model sonnet  # ... with a firmware folder
+vdevgen runs                                # table of single runs
+vdevgen bench run -m lm75 -m btusb -m r6040 -b claude --model opus    # benchmark (see Benchmark)
+vdevgen bench run --dir ~/drivers -k ~/src/vendor-linux -b claude --model opus
+vdevgen bench list / resume <name> / report <name>
 vdevgen launch <run-id>                     # guest shell in this terminal
 vdevgen fuzz <run-id> --scope driver,net/core   # AFL++ campaign (options: see Device-side fuzzing)
 vdevgen fuzz-status <run-id>                # campaigns, execs, crashes
@@ -147,12 +215,98 @@ vdevgen fuzz-status <run-id>                # campaigns, execs, crashes
 Each run also records:
 
 - **coverage**: driver functions that ran, out of the driver's traceable functions. It is
-  measured with ftrace's function profiler in every context, including IRQ. A module's
-  functions can only be filtered after it is loaded, so the agent loads the driver, unbinds the
-  device (not measured), starts the profiler and binds again: probe, open and the data path are
-  counted; `remove()` is not. `PREBOUND` lines record that the first, unmeasured probe bound.
-- **kernel issues**: KASAN, oops, WARN, hangs.
+  measured with ftrace's function profiler in every context, including IRQ. Before loading the
+  driver, the agent writes a `:mod:<module>` filter. The kernel keeps it (4.13 and later) and
+  applies it when the module loads, so probe, open and the data path are counted from the
+  first load. The driver is never unbound, so its `remove()` never runs: a buggy `remove()`
+  is not the device's problem. On kernels without pending module filters, profiling starts
+  after the load, and probe is not counted.
+- **kernel issues**: oops, WARN, hangs.
 - tokens, cost and time per iteration.
+
+**Two kernels.** Each kernel tree is built twice, from the same source:
+
+| Kernel | Used by | Config | Build dir |
+|---|---|---|---|
+| generation | the device generation loop, Launch VM, GDB | `common` + arch + `gen.config`: no bug detectors (KASAN, KCOV, KCSAN, KFENCE, UBSAN, atomic-sleep checks off, even if the tree's own `.config` enables them) | `<build>-gen` |
+| fuzz | fuzz campaigns | `common` + arch + `fuzz.config`: KASAN, KCOV, atomic-sleep checks | `<build>` |
+
+Device generation only checks that the device works. A driver's own bugs are the fuzz
+campaign's findings and must not fail the device. In generation, only a guest that cannot
+go on fails an iteration: an oops, a NULL dereference, a panic, a lockup or a VM timeout.
+Other kernel messages (WARN, UBSAN) are still logged, and given to the LLM as hints.
+
+When a campaign is prepared, vdevgen builds the fuzz kernel with the driver: the same
+`CONFIG_…=m`, or the custom project rebuilt against it. It writes it to `<run>/fuzz-kernel/`
+with its own initrd (modules, firmware, syscall filter). A module built for the generation
+kernel is never loaded into the KASAN kernel. Runs made before the split were generated on
+the fuzz kernel; their campaigns use the run's kernel as before.
+
+The first run on a tree builds its generation kernel, and the first campaign builds its fuzz
+kernel. Each takes several minutes; later builds are incremental.
+
+## Benchmark
+
+How many drivers of a set get a working generated device, with one LLM configuration. Each
+driver gets one normal run (generate, compile into QEMU, boot, verify: the stages above; no
+fuzzing). A driver counts as **working** when its run reaches the target stage: S6_DATA by
+default, or S5_IFACE for drivers whose interface has no data check (as in single runs).
+
+```bash
+# kernel-tree drivers: by name, from a file, or every driver matching a search / bus
+vdevgen bench run -m lm75 -m btusb -m 8139too -b claude --model opus -n 6
+vdevgen bench run --modules-file mydrivers.txt -b ollama --model qwen3.8:27b-gpu -o num_ctx=65536
+vdevgen bench run --all --bus usb --search bluetooth --limit 20 -b claude --model sonnet
+vdevgen bench run -m btsdio -k ~/src/vendor-linux ...      # the module from another kernel tree
+# a folder whose subfolders (and .c files) are driver projects, optionally with their kernel tree
+vdevgen bench run --dir ~/drivers -k ~/src/vendor-linux -b claude --model opus
+vdevgen bench run ... --dry-run          # list the drivers only
+vdevgen bench resume <name>              # after Ctrl+C / a crash: the drivers not finished
+vdevgen bench report <name> [--show]     # rewrite report.md / results.csv
+vdevgen bench list
+```
+
+The LLM options are exactly those of `vdevgen run` (`-b`, `--model`, `-o key=value`, `-n`,
+`--target`, `--budget`), and the TUI's benchmark mode uses the same LLM panel as a single run.
+Every driver ends as one of:
+
+| Outcome | Meaning |
+|---|---|
+| working | reached the target stage |
+| failed | the LLM used its iterations without reaching it |
+| not eligible | stopped before any LLM call: no supported bus, a device the bus cannot attach (e.g. SPI), a module that does not build on the architecture, a subfolder that is not a driver project |
+| error | infrastructure failure (a build tree, docker, the LLM backend) |
+| cancelled | the benchmark was stopped during this driver |
+
+The headline is **working / (working + failed)**. Not-eligible drivers and errors are listed
+with their reason but not counted against the LLM.
+
+`benchmarks/<name>/` holds `bench.json` (definition), `results.json` (written after every
+driver), `bench.log`, `results.csv` and `report.md`. The report has:
+- the setup: kernel, QEMU, LLM, options, iterations and target;
+- the headline and outcome counts;
+- the stage funnel (how many attempted drivers reached at least S1…S6) and a per-bus table;
+- effort: tokens, cost, time, and iterations to a working device;
+- a per-driver table with run IDs;
+- the reason for every failure (the failing stage and its first concrete error, e.g. QEMU's
+  message) and for every not-eligible driver.
+
+Each driver's run is a normal run in `runs/`, so `vdevgen launch`, the TUI's Runs… list and
+fuzzing work on it.
+
+- Drivers run one after another. With `-k`, the kernel tree is copied and built once, at the
+  start.
+- Nothing is fuzzed, but the device must still contain the fuzz hooks: S6_DATA measures the
+  data the driver receives through them, the same as in single runs.
+- A driver whose `CONFIG_…=m` fails to build is not eligible, and the kernel config goes back
+  to its state before that driver. Later drivers are not affected.
+- If the LLM backend fails (a usage limit, a stopped Ollama), the benchmark stops. That driver
+  counts as an error, and `bench resume` runs it again.
+- For `--model` with the replay backend, `{module}` is replaced by each driver's module name.
+  That makes token-free test benchmarks possible, e.g. `--model fixtures/{module}.c`.
+- An in-tree benchmark enables each driver's `CONFIG_…=m` in the shared kernel build, the same
+  as single runs do. The kernel image changes, so older runs' fuzz campaigns lose built-in
+  kernel scope (their modules still work).
 
 ## Fair comparison between backends
 
@@ -318,9 +472,11 @@ testcase starts from the restored state: no reboot. `vm-crashes/` keeps the firs
 20 records of each crash title in full and counts the rest (`index.json`). Dead-driver detection is off
 (a restore revives the driver).
 
-Limits. Validated on PCI only (r6040, btintel_pcie, the planted myr6040: every
-generated device so far is PCI); the USB/I2C/SSI parent restore is built in but
-untested. The restore covers the device *instance*: static variables and heap
+Limits. Validated on PCI (r6040, btintel_pcie, the planted myr6040), USB (the
+btusb self-test device: USB parent state + xHCI), I2C (the lm75 self-test
+device: I2C slave state + ICH9 SMBus) and SDIO (the btsdio self-test device: SDIO
+core state + sdhci-pci), 0 differences in verify mode; the SSI
+parent restore is built in but untested. The restore covers the device *instance*: static variables and heap
 memory behind pointers (`g_malloc`, `Fifo8` buffers) keep what the previous
 testcase left. No generated device so far has either; `prepare` checks the source
 and warns (`snapshot_warnings` in campaign.json) when one does.
@@ -364,6 +520,9 @@ Measured (snapshots, 5–10 min of AFL each, busy shared host so execs/s vary ±
 | planted myr6040 | driver + `net/core` (built in, 1,785 functions) | 139,773 | 975–1,110 | 100%, nothing masked | 24.5–37 |
 | btintel_pcie | driver | 3,802 | 536 | 100% | 14 |
 | btintel_pcie | driver + `net/bluetooth` (the `bluetooth` module) | 108,028 | 1,832 | 100% (476 blocks masked by calibration) | 6.1 (host load 70 on 48 cores) |
+| btusb on the USB self-test device (xHCI) | driver + `net/bluetooth` | 110,135 | 4,494 in 4 min | 100%, nothing masked; snapshot verify: 0 differences in 1,301 restores | 40 |
+| btsdio on the SDIO self-test device (sdhci-pci) | driver + `net/bluetooth` | 104,688 | 4,066 in 4 min | 100%, nothing masked; snapshot verify: 0 differences in 1,201 restores | 5.3 |
+| lm75 on the I2C self-test device (ICH9 SMBus) | driver + `drivers/hwmon` + `drivers/i2c` (built in) | 11,446 | 151 (lm75's data path has no data-dependent branches: nothing more to find) | 100%; snapshot verify: 0 differences in 801 restores | 8 (3.3 before the fork-free sensor reads) |
 
 The planted bug was found with the wider scope too. The AFL map size matters:
 the shim reports the campaign's size in the forkserver handshake (an
@@ -465,18 +624,23 @@ points returned, in order; replayed as fuzz input they reproduce normal operatio
 
 **Run it:** TUI: select a run, press **Fuzz ⚡ (F9)**: a dialog asks for the
 coverage scope (driver module, all modules, any kernel source directories, with a
-filter), the fuzz mode, snapshots and the exercise loop; AFL++'s UI then opens in
-the Fuzz tab. CLI:
+filter), the fuzz mode, snapshots, the exercise loop and a time limit; AFL++'s UI
+then opens in the Fuzz tab. CLI:
 
 ```bash
 vdevgen fuzz <run-id> [--name N] [--mode payload|all] [--window-ms 20] [--exercise/--no-exercise]
              [--scope driver,modules,<module>,<kernel dir>...] [--counts/--no-counts] [--calib-runs 6]
              [--exclude func1,func2] [--stuck 28] [--restart-every 0]
-             [--snapshot/--no-snapshot] [--headless]
-vdevgen fuzz <run-id> --name N        # resume an existing campaign
+             [--snapshot/--no-snapshot] [--time 8h] [--headless]
+vdevgen fuzz <run-id> --name N        # resume an existing campaign (--time sets a new limit)
 vdevgen fuzz-status <run-id> [N]
-vdevgen fuzz-scopes [filter]          # kernel source directories a scope can name
+vdevgen fuzz-scopes [filter] [--run <id>]   # kernel source directories a scope can name (of the run's kernel)
 ```
+
+**Time limit:** none by default (a campaign runs until stopped). `--time` (or the
+dialog's box) takes `3600`, `30m`, `8h`, `2d`, `1h30m`: afl-fuzz's `-V`, counted from
+the start of fuzzing (the VM boot is not counted); then AFL, the VM and the container
+stop, and the results stay. A resumed campaign gets the limit again from its restart.
 
 Results: `runs/<run>/fuzz/<name>/` (`out/` is AFL's output directory).
 
@@ -486,16 +650,18 @@ Results: `runs/<run>/fuzz/<name>/` (`out/` is AFL's output directory).
 config/            versions.toml, defaults.toml, kernel/*.config, buildroot/*.config
 docker/            builder/Dockerfile, scripts/*.sh (fetch, qemu-build, kernel-build,
                    module-build, rootfs-build, mkinitrd)
-qemu-support/      overlay copied into the QEMU tree: hw/vdevgen (fuzz API, gen/ slot)
+qemu-support/      overlay copied into the QEMU tree: hw/vdevgen (fuzz API, snapshots,
+                   SDIO card core, gen/ slot); patches/ (small QEMU patches, applied once)
 rootfs/agent/init  guest agent (PID 1): load driver, find bound device + interfaces,
                    exercise them, ftrace profile, report "VDEVGEN:" lines
 prompts/           Jinja2 prompt templates
 src/vdevgen/
   config.py        paths + settings          dockerenv.py   docker-py wrapper
   analysis/        driver source, tree-sitter parsing, facts, kernel driver index
-  buses/           bus plugins (pci implemented; usb/i2c/spi/platform detect+analyse)
+  buses/           bus plugins (pci, usb, i2c, sdio implemented; spi/platform detect+analyse)
   llm/             backend interface, claude_cli, ollama, replay (re-verify a saved answer / .c)
-  build/           QEMU tree, kernel tree / modules / initrd, setup
+  bench/           benchmark: suite (many drivers, one LLM config), report (Markdown/CSV), summary
+  build/           QEMU tree, kernel trees (shared, or a custom driver's own: ktree.py) / modules / initrd, setup
   run/             QEMU command lines, guest report parser
   pipeline/        runner (the loop), stages, prompting, code extraction, records
   session/         interactive VM sessions (console, gdb, monitor)
@@ -507,6 +673,78 @@ tests/             pytest: units, terminal widget, TUI smoke, e2e (env-gated), f
 work/              (gitignored) sources and build trees
 runs/              (gitignored) run artifacts: runs/<id>/{run.json, iter-NN/, best/}
 ```
+
+## USB
+
+A USB driver's device is a QEMU `USBDevice` on its own xHCI controller
+(`-device qemu-xhci,id=vdevxhci -device vdevgen-<module>,bus=vdevxhci.0`; the
+machine runs with `-nodefaults`). The match table is the one the driver's
+`usb_driver` / `MODULE_DEVICE_TABLE(usb, ...)` names (a driver's other
+`usb_device_id` tables are quirk lists), parsed from every `include/linux/usb.h`
+macro; `driver_info` is shown to the LLM so it avoids ignore entries. The guest
+agent prints each device's IDs and device/interface classes from sysfs
+(`VDEVGEN:USBDEV`), so S3 also checks class-based matches. The prompt section
+(`prompts/buses/usb.md.j2`, reference `hw/usb/dev-wacom.c`) maps the fuzz-source
+API onto IN transfers (no MMIO/DMA on USB) and asks for snapshot-safe devices:
+answer every packet at once (NAK, data or STALL; no `USB_RET_ASYNC`), keep queues
+in the state struct, and produce unsolicited IN data only while the driver polls
+that endpoint (cleared in `ep_stopped`): data left queued when a driver reopens
+completes its first transfer before e.g. btusb is ready, and btusb then never
+reads the endpoint again (found with the self-test device, traced with QEMU's
+`usb_xhci_*` events).
+
+## I2C / SMBus
+
+An I2C driver's device is a QEMU `I2CSlave` on the q35 machine's ICH9 SMBus
+controller (`-device vdevgen-<module>,bus=i2c,address=0xNN`; Linux `i2c-i801`,
+built in). I2C does not enumerate devices, so the guest declares the client: the
+harness passes `vdevgen.i2c=<name>@<address>` on the kernel command line (stored in
+`best/device_append.txt` next to `device_args.json`, used by verify, launch and
+fuzz), and the agent writes it to the adapter's `new_device` before loading the
+driver, after an SMBus quick command (no data) shows whether anything answers at
+the address (S3). The name is the chip the module is named after if its
+`i2c_device_id` table lists it, else the table's first entry (or an OF compatible
+without the vendor prefix); the address is the first one the driver lists
+(`normal_i2c`, `I2C_ADDRS`) outside 0x50-0x57 (q35's SPD EEPROMs), else 0x48.
+
+Limits:
+
+- The controller does SMBus transactions only. Drivers that need raw I2C
+  (`i2c_transfer`, `i2c_master_send/recv`, `I2C_FUNC_I2C`) and make no SMBus calls
+  get a warning before the run; they will likely fail with `-EOPNOTSUPP`.
+- Drivers with only ACPI matching (no `i2c_device_id` or OF table) are refused: there
+  is no name to declare them with.
+- No interrupt line: the driver reads the device when user space reads, or from
+  its own polling.
+
+While fuzzing, the agent reads hwmon/iio attributes with the shell's `read` (no
+fork per value): 3.3 → 8 execs/s on lm75.
+
+## SDIO
+
+QEMU emulates SD memory cards and eMMC, not SDIO cards. vdevgen adds an SDIO card
+core (`qemu-support/hw/vdevgen/vdevgen-sdio.c`, API in
+`qemu-support/include/hw/vdevgen/sdio.h`). It implements the protocol (CMD0/5/3/7,
+CMD52, CMD53 byte and block mode, R4/R5/R6), function 0 (CCCR, FBR, CIS tuples from
+the device's vendor/device/class) and the card interrupt. A generated device derives
+from `TYPE_VDEV_SDIO` and implements only its function registers (`read`/`write`, and
+optionally `read_block`/`write_block` for CMD53 data). Two small QEMU patches
+(`qemu-support/patches/`, applied by the QEMU build) let the SD bus carry a card that
+is not an SD memory card, and make `sdhci` raise Card Interrupt from the card's
+DAT[1] level (Linux's sdhci always relies on it for SDIO).
+
+The card sits on `sdhci-pci` (`-device sdhci-pci,id=vdevsd -device
+vdevgen-<module>,bus=sd-bus`); the guest kernel has `MMC`, `MMC_SDHCI` and
+`MMC_SDHCI_PCI` built in (`config/kernel/x86_64.config`). SDIO enumerates: Linux
+reads the CIS and probes each function, so S3 is a real ID match (`SDIODEV` lines).
+The core's state is plain data in the device instance, so the snapshot saves it with
+the device's own fields. QEMU's `sdhci-pci` registers the plain SDHCI VMState, without
+its PCI part: the snapshot saves and restores the controller's PCI state itself
+(without it the controller's BAR stays unmapped after a restore and its interrupt
+storms).
+
+Limits: one card per controller; no SPI-mode SDIO; no SD memory part (combo cards);
+x86_64 only so far.
 
 ## Extending
 
@@ -535,6 +773,20 @@ runs/              (gitignored) run artifacts: runs/<id>/{run.json, iter-NN/, be
     Tab goes to the shell, Ctrl+] releases focus; Cancel/quit during a run stops the claude
     process group and the run's containers; Launch replaces a leftover VM container
   - fuzz input mode on a generated device (see Fuzz-source API)
+  - USB without any LLM: `btusb` on a hand-written Bluetooth HCI device
+    (`tests/fixtures/selftest_usb_bt.c`, `-b replay`): xHCI attach, enumeration by
+    device class, probe, `hci0` up, 117 HCI events through the fuzz point (S6), then
+    fuzzing with snapshots (table in Device-side fuzzing). No LLM-generated USB device
+    yet
+  - I2C without any LLM: `lm75` on a hand-written LM75 (`tests/fixtures/selftest_i2c_lm75.c`):
+    client declared on the SMBus adapter, quick-command answer (S3), probe, `hwmon0`,
+    `temp1_input` through the fuzz points (S6), then fuzzing with snapshots. No
+    LLM-generated I2C device yet
+  - SDIO without any LLM: `btsdio` on a hand-written Bluetooth Type-A SDIO controller
+    (`tests/fixtures/selftest_sdio_bt.c`): card initialised by Linux on `sdhci-pci`
+    ("new high speed SDIO card"), function matched by class (S3), probe, `hci0` up, 117
+    HCI events through card interrupts and CMD53 reads (S6), then fuzzing with snapshots.
+    No LLM-generated SDIO device yet
 - **LLM results so far (r6040, one run each, not a benchmark yet)**
   - `claude:opus`: S6 on iteration 1 (101 RX frames, 75% function coverage, $0.48, 3.5 min)
   - `ollama:qwen3.8:27b-gpu`: best S5 (compiles, binds, `eth0` appears, no RX data) in 4
@@ -542,7 +794,7 @@ runs/              (gitignored) run artifacts: runs/<id>/{run.json, iter-NN/, be
     slightly from the Opus run: the `hw/pci/pci_device.h` note and the loop/cut-off hints were
     added after it.
 - **Next**
-  - USB (qemu-xhci), I2C (i801 SMBus), and platform/SPI on arm64 `virt` with generated
+  - platform/SPI on arm64 `virt` with generated
     device-tree nodes
   - the arm64 kernel and rootfs
   - a Debian image for syzkaller

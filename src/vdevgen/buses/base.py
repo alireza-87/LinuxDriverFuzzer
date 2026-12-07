@@ -40,6 +40,8 @@ class BusPlugin(ABC):
     arches: tuple[str, ...] = ("x86_64",)
     registration: tuple[str, ...] = ()  # regexes that identify a driver for this bus
     prompt_template: str = ""          # prompts/buses/<name>.md.j2
+    # kernel headers whose #defines resolve the symbols of the match table
+    id_headers: tuple[str, ...] = ("include/linux/pci_ids.h", "include/uapi/linux/pci_regs.h")
 
     def detect(self, text: str) -> int:
         return sum(len(re.findall(p, text)) for p in self.registration)
@@ -55,11 +57,32 @@ class BusPlugin(ABC):
     def qemu_parent_type(self) -> str:
         return ""
 
-    def device_args(self, type_name: str, props_help: str) -> list[str]:
+    def device_args(self, type_name: str, props_help: str, facts: "DriverFacts | None" = None) -> list[str]:
         return ["-device", type_name]
+
+    def extract_info(self, text: str, defines: dict[str, str]) -> dict:
+        """bus-specific facts from the driver source (stored in facts.bus_info)"""
+        return {}
+
+    def kernel_args(self, type_name: str, facts: "DriverFacts") -> str:
+        """guest kernel parameters the attached device needs (e.g. what the
+        guest agent must instantiate on a bus without enumeration)"""
+        return ""
+
+    def attach_problem(self, facts: "DriverFacts") -> str:
+        """why this driver's device cannot be attached at all ("" = it can)"""
+        return ""
+
+    def warnings(self, facts: "DriverFacts") -> list[str]:
+        """known limits that may keep the driver from working with the attached device"""
+        return []
 
     def enumerated(self, report: "GuestReport", facts: "DriverFacts") -> tuple[bool, str]:
         return (bool(report.bound), "")
+
+    def enumeration_view(self, report: "GuestReport") -> tuple[str, list[str]]:
+        """(title, lines): what the guest saw on this bus, for the S3 feedback"""
+        return "lspci -nnk", report.lspci
 
     def not_implemented_reason(self) -> str:
         return (f"The {self.title} bus plugin can detect and analyse drivers but cannot "
@@ -133,3 +156,22 @@ def id_tables(text: str, struct: str) -> list[str]:
             i += 1
         out.append(text[m.end():i - 1])
     return out
+
+
+def matchable_id_tables(text: str, struct: str, bus: str) -> list[tuple[str, str]]:
+    """(name, body) of the `struct <struct>` tables the kernel matches devices
+    against: the ones named by `.id_table =` or `MODULE_DEVICE_TABLE(<bus>, ...)`.
+    A driver's other tables of the same type are quirk/ignore lists used inside
+    probe. All tables if none is named that way."""
+    tables = []
+    for m in re.finditer(rf"struct\s+{struct}\s+(\w+)\s*\[\s*\w*\s*\]\s*(?:__\w+\s*)*=\s*\{{", text):
+        depth, i = 1, m.end()
+        while i < len(text) and depth:
+            depth += {"{": 1, "}": -1}.get(text[i], 0)
+            i += 1
+        tables.append((m.group(1), text[m.end():i - 1]))
+    named = set(re.findall(r"\.id_table\s*=\s*&?\s*(\w+)", text))
+    named |= set(re.findall(r"\.of_match_table\s*=\s*(?:of_match_ptr\s*\(\s*)?(\w+)", text))
+    named |= set(re.findall(rf"MODULE_DEVICE_TABLE\s*\(\s*{bus}\s*,\s*(\w+)\s*\)", text))
+    chosen = [t for t in tables if t[0] in named]
+    return chosen or tables

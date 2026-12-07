@@ -35,6 +35,7 @@ class Paths:
         self.agent = self.root / "rootfs" / "agent"
         self.work = Path(os.environ.get("VDEVGEN_WORK", self.root / "work"))
         self.runs = Path(os.environ.get("VDEVGEN_RUNS", self.root / "runs"))
+        self.benchmarks = Path(os.environ.get("VDEVGEN_BENCHMARKS", self.root / "benchmarks"))
         self.src = self.work / "src"
         self.build = self.work / "build"
         self.cache = self.work / "cache"

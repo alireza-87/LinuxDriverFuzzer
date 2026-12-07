@@ -23,10 +23,11 @@ from pathlib import Path
 from typing import Callable
 
 from .. import dockerenv
+from ..analysis import firmware
 from ..analysis.facts import DriverFacts, analyze, source_bundle
 from ..analysis.source import DriverSource, from_custom, from_intree
 from ..buses import registry as buses
-from ..build import kernel, qemu
+from ..build import kernel, ktree, qemu
 from ..config import linux_src, paths, settings
 from ..llm import registry as llms
 from ..llm.base import LLMError, LLMRequest
@@ -34,7 +35,7 @@ from ..run import report as rreport
 from ..run.vm import ARCHES, VMSpec, device_properties, run_verify
 from . import codeparse, prompting
 from .models import DriverSpec, IterationRecord, RunConfig, RunRecord
-from .stages import Stage, evaluate, s6_measurable
+from .stages import Stage, crash_context, evaluate, s6_measurable
 
 EventFn = Callable[[str, dict], None]
 
@@ -43,9 +44,22 @@ class Cancelled(Exception):
     pass
 
 
+class Blocked(RuntimeError):
+    """LLM iterations cannot help: the guest lacks something the driver needs
+    (firmware), and the device model cannot change that."""
+
+
+class NotEligible(RuntimeError):
+    """The driver cannot be attempted (before any LLM call): no supported bus,
+    a device that cannot be attached, a module that does not build... A
+    benchmark counts these apart from LLM failures."""
+
+
 def resolve_driver(spec: DriverSpec) -> DriverSource:
     if spec.kind == "intree":
-        return from_intree(linux_src(), spec.rel_dir, spec.module, spec.kconfig, spec.files)
+        # a module of the shared tree, or of a custom tree (kernel_src)
+        root = Path(spec.kernel_src) if spec.kernel_src else linux_src()
+        return from_intree(root, spec.rel_dir, spec.module, spec.kconfig, spec.files)
     return from_custom(Path(spec.path), spec.module)
 
 
@@ -57,8 +71,11 @@ def new_run_id(cfg: RunConfig, module: str) -> str:
 
 class Pipeline:
     def __init__(self, cfg: RunConfig, on_event: EventFn | None = None,
-                 cancel: threading.Event | None = None) -> None:
+                 cancel: threading.Event | None = None, tree_ready: bool = False) -> None:
+        """tree_ready: a custom kernel tree was already copied and built for
+        this run (a benchmark prepares it once for all its drivers)"""
         self.cfg = cfg
+        self.tree_ready = tree_ready
         self.on_event = on_event or (lambda kind, data: None)
         self.cancel = cancel or threading.Event()
         self.run_dir: Path | None = None
@@ -96,9 +113,16 @@ class Pipeline:
         cfg = self.cfg
         t_run = time.monotonic()
         src = resolve_driver(cfg.driver)
-        rid = new_run_id(cfg, src.module)
+        base_id = rid = new_run_id(cfg, src.module)
+        n = 1
+        while True:     # two runs started in the same second
+            try:
+                (paths().runs / rid).mkdir(parents=True)
+                break
+            except FileExistsError:
+                n += 1
+                rid = f"{base_id}-{n}"
         self.run_dir = run_dir = paths().runs / rid
-        run_dir.mkdir(parents=True)
         v = settings().versions
         self.record = rec = RunRecord(id=rid, created=datetime.now(), config=cfg,
                                       versions={"qemu": v.qemu, "linux": v.linux, "buildroot": v.buildroot})
@@ -109,6 +133,14 @@ class Pipeline:
         except Cancelled:
             rec.status = "cancelled"
             self.log("run cancelled")
+        except NotEligible as e:
+            rec.status = "not_eligible"
+            rec.error = str(e)
+            self.log(f"NOT ELIGIBLE: {e}")
+        except Blocked as e:
+            rec.status = "blocked"
+            rec.error = str(e)
+            self.log(f"STOPPED: {e}")
         except Exception as e:  # keep the record, report the error
             rec.status = "error"
             rec.error = f"{type(e).__name__}: {e}"
@@ -127,62 +159,67 @@ class Pipeline:
         if not ok:
             raise RuntimeError(why)
 
+        # 0. kernel tree: the shared one, or the custom driver's own --------
+        tree = ktree.for_spec(cfg.driver, arch)
+        if tree.custom:
+            self.log(f"kernel: the driver's own tree {tree.origin} (Linux {ktree.source_version(Path(tree.origin))})")
+            if not self.tree_ready:
+                with kernel.lock(arch, tree):
+                    ktree.sync(tree, log=self.build_log(run_dir / "kernel-build.log"))
+
         # 1. analysis ------------------------------------------------------
         self.stage(0, "analyze", "running")
-        facts = analyze(src, linux_src())
+        facts = analyze(src, tree.src)
         (run_dir / "facts.json").write_text(facts.model_dump_json(indent=2))
         rec.bus = facts.bus
         rec.facts_summary = facts.summary_lines()
         for line in rec.facts_summary:
             self.log(f"  {line}")
         if not facts.bus:
-            raise RuntimeError("could not detect the driver's bus (no registration macro found)")
+            raise NotEligible(buses.no_bus_reason("\n".join(
+                f.read_text(errors="replace") for f in src.all_files() if f.is_file())))
         bus = buses.get(facts.bus)
         if not bus.implemented:
-            raise RuntimeError(bus.not_implemented_reason())
+            raise NotEligible(bus.not_implemented_reason())
+        problem = bus.attach_problem(facts)
+        if problem:
+            raise NotEligible(f"{bus.title}: {problem}")
+        fw_plan = firmware_plan(src, cfg.driver)
+        for line in firmware_lines(fw_plan):
+            self.log(line)
+        for w in bus.warnings(facts) + driver_warnings(src, fw_plan):
+            self.log(f"WARNING: {w}")
+            self.on_event("warning", {"message": w})
         if arch not in bus.arches:
-            raise RuntimeError(f"{bus.title} devices are supported on {bus.arches}, not {arch}")
+            raise NotEligible(f"{bus.title} devices are supported on {bus.arches}, not {arch}")
         self.stage(0, "analyze", "ok", f"{facts.bus}, {len(facts.ids)} ids")
         self._save()
 
         # 2. kernel + driver module + initrd --------------------------------
+        # the generation kernel: no bug detectors (KASAN etc. are the fuzz
+        # kernel's, fuzz/campaign.py); the device only has to work
         self.check_cancel()
         self.stage(0, "driver", "running")
-        extra_kos: list[Path] = []
-        with kernel.lock(arch):
-            if src.kind.value == "intree":
-                self.log(f"enabling CONFIG_{src.kconfig}=m and building the kernel ({arch})")
-                r = kernel.build(arch, [src.kconfig] if src.kconfig else [],
-                                 log=self.build_log(run_dir / "kernel-build.log"))
-                if not r.ok:
-                    raise RuntimeError("kernel/driver build failed (see log)")
-            else:
-                if not kernel.is_built(arch):
-                    r = kernel.build(arch, log=self.build_log(run_dir / "kernel-build.log"))
-                    if not r.ok:
-                        raise RuntimeError("kernel build failed")
-                self.log(f"building out-of-tree driver {src.project}")
-                r, extra_kos = kernel.build_external(arch, Path(src.project), run_dir / "driver-build",
-                                                     log=self.build_log(run_dir / "driver-build.log"))
-                if not r.ok or not extra_kos:
-                    raise RuntimeError("the custom driver does not build against Linux "
-                                       f"{settings().versions.linux} (see driver-build.log)")
-            kdir = run_dir / "kernel"
-            kdir.mkdir(exist_ok=True)
-            kimage = kdir / kernel.image(arch).name
-            shutil.copy2(kernel.image(arch), kimage)
-            (kdir / "kernelrelease").write_text(kernel.release(arch))
-            initrd = run_dir / "initrd.img"
-            r = kernel.make_initrd(arch, initrd, extra_kos, log=self.build_log(run_dir / "initrd.log"))
-            if not r.ok:
-                raise RuntimeError("initrd assembly failed")
+        fw_dir = None
+        if fw_plan.files:
+            fw_dir = run_dir / "firmware"       # under runs/: visible to the builder container
+            firmware.stage(fw_plan, fw_dir)
+
+        def warn(w: str) -> None:
+            self.log(f"WARNING: {w}")
+            self.on_event("warning", {"message": w})
+        initrd = run_dir / "initrd.img"
+        kimage = prepare_kernel(arch, src, tree, work=run_dir, kdir=run_dir / "kernel", initrd=initrd,
+                                fw_dir=fw_dir, log=self.log, build_log=self.build_log, warn=warn,
+                                rebuild_tree=tree.custom and not self.tree_ready)
         self.stage(0, "driver", "ok", src.module)
 
         # 3. prompt ----------------------------------------------------------
         driver_text, stats = source_bundle(src, facts, cfg.source_budget_tokens)
         rec.source_stats = stats
         prof = ARCHES[arch]
-        system, initial = prompting.render_initial(facts, bus, driver_text, stats, arch, prof.machine)
+        system, initial = prompting.render_initial(facts, bus, driver_text, stats, arch, prof.machine,
+                                                   linux_version=kernel.release(arch, tree))
         type_name, _, filename = prompting.type_names(facts.module)
         self.log(f"prompt: {len(system) + len(initial)} chars (~{int((len(system) + len(initial)) / 3.5)} tokens), "
                  f"driver source {stats['mode']}")
@@ -202,6 +239,7 @@ class Pipeline:
         prev_failure: tuple[str, str, str, list[str]] | None = None
         prev_cut_off = False
         best_stage = -1
+        prev_fw_sig = None      # (reached, functions hit, missing firmware) of the last iteration
 
         for n in range(1, cfg.max_iterations + 1):
             self.check_cancel()
@@ -300,7 +338,8 @@ class Pipeline:
                 self.stage(n, "VM", "running", "booting")
                 props = device_properties(None, arch, type_name)
                 spec = VMSpec(arch=arch, kernel=kimage, initrd=initrd, module=src.module,
-                              device_args=bus.device_args(type_name, props),
+                              device_args=bus.device_args(type_name, props, facts),
+                              device_append=bus.kernel_args(type_name, facts),
                               fuzz_trace=it_dir / "fuzz-trace.txt",
                               memory=settings().run.vm_memory, smp=settings().run.vm_smp,
                               settle_s=settings().run.settle_s, exercise_s=settings().run.exercise_s)
@@ -313,6 +352,23 @@ class Pipeline:
                 points = rreport.parse_fuzz_trace(it_dir / "fuzz-trace.txt")
                 ev = evaluate(rep, vm.output, facts, bus, points, generated=True,
                               require_hooks=cfg.require_fuzz_hooks)
+                fatal = sorted(rreport.fatal_issues(ev.kernel_issues),
+                               key=lambda l: l.split("]", 1)[0] if l.startswith("[") else "~")
+                if fatal and (ev.reached >= target or not rep.finished):
+                    # the guest died: after every stage passed, or before the
+                    # test agent could report (later stages are unknown, not failed)
+                    ev.crash = fatal[0].split("] ", 1)[-1][:160]
+                    ev.details = ((f"Every stage up to {target.name} passed, but the guest kernel crashed while "
+                                   f"the driver ran with your device ({ev.crash}), so the device does not count "
+                                   "as working." if ev.reached >= target else
+                                   f"The guest kernel crashed while the driver ran with your device "
+                                   f"({ev.crash}), after {ev.reached.name}; the test could not finish, so the "
+                                   "later stages are unknown.")
+                                  + " The driver's kernel messages before the crash (what your device made it "
+                                  "do):\n```\n" + crash_context(rep, facts, fatal[0], serial=vm.output) + "\n```")
+                    ev.hints.append("A real device only sends data (events, interrupts, packets) when the driver "
+                                    "has asked for it or enabled it; data sent at other times (e.g. before the "
+                                    "interface is up) takes driver paths that are not meant to run.")
                 (it_dir / "report.json").write_text(rep.model_dump_json(indent=2))
                 (it_dir / "eval.json").write_text(ev.model_dump_json(indent=2))
                 if int(ev.reached) > best_stage:
@@ -322,6 +378,7 @@ class Pipeline:
                     shutil.copy2(it_dir / "device.c", best / "device.c")
                     qemu.snapshot_binary(prof.qemu_binary, best)
                     (best / "device_args.json").write_text(json.dumps(spec.device_args))
+                    (best / "device_append.txt").write_text(spec.device_append)
                     (best / "iteration").write_text(str(n))
                     rec.best_iteration, rec.best_stage = n, best_stage
 
@@ -335,16 +392,37 @@ class Pipeline:
                     self.stage(n, s.name, "ok")
             if ev.failed is not None:
                 self.stage(n, ev.failed.name, "fail", ev.details.splitlines()[0][:200] if ev.details else "")
-            it.summary = f"reached {ev.reached.name}" + (f", failed {ev.failed.name}" if ev.failed else "")
+            it.summary = f"reached {ev.reached.name}" + (f", failed {ev.failed.name}" if ev.failed else "") \
+                + (f", then the guest kernel crashed ({ev.crash[:80]})" if ev.crash else "")
             self.log(f"iteration {n}: {it.summary}; coverage {ev.coverage:.0%} "
                      f"({ev.functions_hit}/{ev.functions_total} functions)")
             if ev.kernel_issues:
                 self.log(f"kernel issues: {ev.kernel_issues[0][:200]}")
             self._finish_iter(it, t_it)
 
-            if ev.reached >= target and not ev.kernel_issues:
+            if ev.reached >= target and not rreport.fatal_issues(ev.kernel_issues):
+                if ev.kernel_issues:
+                    self.log(f"the driver reported kernel problems that did not stop it "
+                             f"({len(ev.kernel_issues)} lines, see iter-{n:02d}/serial.log); the device works")
                 rec.status = "success"
                 return
+            fw_missing = firmware.failed_loads(vm.output, fw_plan.names) \
+                if fw_plan.names and ev.reached >= Stage.S2_BOOT else []
+            if fw_missing and ev.failed is not None and ev.failed <= Stage.S5_IFACE:
+                ev.hints.append(f"The driver could not load firmware file(s) {', '.join(fw_missing)}: the guest "
+                                "has no such file. Your device cannot change that; if the driver can continue "
+                                "without it (optional firmware), make the device handle that path.")
+                sig = firmware.stuck_signature(ev.reached, [f for f, h in rep.hits.items() if h], fw_missing)
+                if firmware.blocked_by_firmware(prev_fw_sig, sig):
+                    raise Blocked(
+                        f"two different devices failed the same way at {ev.failed.name} (same driver functions "
+                        f"run), each time with firmware the driver loads missing in the guest "
+                        f"({', '.join(fw_missing)}): most likely the driver cannot go on without it. Give the "
+                        "folder with the firmware files (--firmware DIR, or the firmware field in the TUI) "
+                        "and run again")
+                prev_fw_sig = sig
+            else:
+                prev_fw_sig = None
             prev_eval = ev.reached
             details = ev.details
             if ev.kernel_issues:
@@ -361,3 +439,156 @@ class Pipeline:
         it.seconds = time.monotonic() - t0
         self._save()
         self.on_event("iteration_done", {"n": it.n, "reached": it.reached, "summary": it.summary})
+
+
+def file_log(path: Path, log) -> Callable[[str], None]:
+    """Log callback for long builds: everything to `path`, only status lines
+    ([vdevgen] ...) and errors to `log`."""
+    fh = path.open("a")
+
+    def out(line: str) -> None:
+        fh.write(line + "\n")
+        fh.flush()
+        if line.startswith("[vdevgen]") or re.search(r"\berror\b|\*\*\*", line, re.I):
+            log(line)
+    return out
+
+
+def prepare_kernel(arch: str, src: DriverSource, tree: "ktree.KernelTree", work: Path, kdir: Path,
+                   initrd: Path, fw_dir: Path | None, log, build_log=None, warn=None,
+                   rebuild_tree: bool = False) -> Path:
+    """Build `tree` (its flavor: gen for device generation, fuzz for a
+    campaign) with the driver: an in-tree driver's CONFIG_=m, or a custom
+    project built against it. Copies the kernel image to `kdir` (with
+    kernelrelease and tree.json) and assembles `initrd` (modules, driver,
+    firmware, syscall filter). Logs go to `work`/*.log. Returns the image.
+    Raises NotEligible when the driver does not build."""
+    build_log = build_log or (lambda path: file_log(path, log))
+    warn = warn or (lambda w: log(f"WARNING: {w}"))
+    extra_kos: list[Path] = []
+    with kernel.lock(arch, tree):
+        if src.kind.value == "intree":
+            log(f"enabling CONFIG_{src.kconfig}=m and building the {tree.flavor} kernel ({arch})")
+            r = kernel.build(arch, [src.kconfig] if src.kconfig else [],
+                             log=build_log(work / "kernel-build.log"), tree=tree)
+            if not r.ok:
+                raise NotEligible(f"CONFIG_{src.kconfig}=m does not build on {arch}"
+                                  + _first_error(r.output, ": ") + f" (see {work.name}/kernel-build.log)")
+        else:
+            # a custom tree is rebuilt every run (incremental): its copy
+            # follows the user's tree
+            if rebuild_tree or not kernel.is_built(arch, tree):
+                log(f"building the {tree.flavor} kernel ({tree.build.name}); the first build takes a while")
+                r = kernel.build(arch, log=build_log(work / "kernel-build.log"), tree=tree)
+                if not r.ok:
+                    raise RuntimeError("kernel build failed" + _first_error(r.output, " at: ")
+                                       + " (see kernel-build.log)")
+            log(f"building out-of-tree driver {src.project} against the {tree.flavor} kernel")
+            r, extra_kos = kernel.build_external(arch, Path(src.project), work / "driver-build",
+                                                 log=build_log(work / "driver-build.log"), tree=tree,
+                                                 module=src.module, sources=list(src.files))
+            if not r.ok or not extra_kos:
+                extra_kos = prebuilt_module(src, arch, tree, r.output, work / "prebuilt", warn)
+        kdir.mkdir(parents=True, exist_ok=True)
+        kimage = kdir / kernel.image(arch, tree).name
+        shutil.copy2(kernel.image(arch, tree), kimage)
+        (kdir / "kernelrelease").write_text(kernel.release(arch, tree))
+        (kdir / "tree.json").write_text(tree.to_json())
+        clashes = ktree.syscall_clashes(tree, arch)
+        if clashes:
+            log("the kernel uses syscall numbers of current Linux for its own syscalls: "
+                + ", ".join(f"{n} = {mine} (current Linux: {ref})" for n, mine, ref in clashes)
+                + ". The guest's user space is built for current Linux and would call them by "
+                "accident; in the guest they return ENOSYS to user space (the kernel is unchanged)")
+        r = kernel.make_initrd(arch, initrd, extra_kos, log=build_log(work / "initrd.log"), tree=tree,
+                               enosys=[n for n, _, _ in clashes], firmware=fw_dir)
+        if not r.ok:
+            raise RuntimeError("initrd assembly failed")
+    return kimage
+
+
+def prebuilt_module(src: DriverSource, arch: str, tree, build_output: str, pre: Path, warn) -> list[Path]:
+    """The custom driver does not build: use a .ko already in the project
+    if it was built for this kernel release (with a warning), else explain."""
+    rel = kernel.release(arch, tree)
+    why = _first_error(build_output, ": ")
+    kos = [k for k in sorted(Path(src.project).rglob("*.ko")) if Path(src.project).is_dir()]
+    mine = [k for k in kos if k.stem.replace("-", "_") == src.module.replace("-", "_")] or kos
+    found = [(k, ko_vermagic(k)) for k in mine]
+    usable = [k for k, vm in found if vm.split(" ")[0] == rel]
+    if usable:
+        # the initrd is assembled in the container: copy it under the run
+        pre.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(usable[0], pre / usable[0].name)
+        warn(f"the driver does not build here{why}; using the prebuilt {usable[0].name} from the project "
+             f"(vermagic {ko_vermagic(usable[0])!r}). It must have been built against this tree with the "
+             "same config: vdevgen's kernels add ftrace/debug options (and KASAN/KCOV in the fuzz kernel), "
+             "which change kernel structure layouts, and the module's own code is not KASAN-instrumented. "
+             "Prefer fixing the build (see driver-build.log)")
+        return [pre / usable[0].name]
+    msg = f"the custom driver does not build against Linux {rel}{why} (see driver-build.log)"
+    if found:
+        vms = ", ".join(f"{k.name}: {vm.split(' ')[0] or '?'}" for k, vm in found[:3])
+        msg += (f". The project's prebuilt module ({vms}) is for another kernel and cannot be loaded into "
+                f"{rel}; give the driver's kernel source tree (--kernel-src, or 'kernel source' in the TUI)")
+    raise NotEligible(msg)
+
+
+def _first_error(output: str, prefix: str) -> str:
+    """the first compiler/make error line of a build's output (of its last
+    attempt, when module-build.sh fell back to the project's Makefile)"""
+    marker = "trying the project's own"
+    if marker in output:
+        output = output[output.rindex(marker):]
+    for line in output.splitlines():
+        if re.search(r"(fatal )?error:|\*\*\* \[|undefined!|ERROR:", line) and "warning:" not in line:
+            return prefix + line.strip()[:240]
+    return ""
+
+
+def ko_vermagic(ko: Path) -> str:
+    """vermagic string of a kernel module file ('' if none)"""
+    m = re.search(rb"vermagic=([^\x00]*)", ko.read_bytes())
+    return m.group(1).decode(errors="replace").strip() if m else ""
+
+
+def firmware_plan(src: DriverSource, spec: DriverSpec | None = None) -> "firmware.Plan":
+    """the firmware files a run installs for this driver (analysis/firmware.py)"""
+    project = Path(src.project) if src.kind.value == "custom" and src.project else None
+    return firmware.make_plan(src.all_files(), project, list(spec.firmware) if spec else [],
+                              auto=spec.firmware_auto if spec else True)
+
+
+def firmware_lines(plan: "firmware.Plan") -> list[str]:
+    """log lines: what is installed, from where"""
+    out = []
+    if plan.files:
+        folders = sorted({str(p.parent) for p in plan.files.values()})
+        out.append(f"firmware: {len(plan.files)} files ({plan.total_bytes >> 10} KiB) for /lib/firmware, from "
+                   + ", ".join(folders[:4]) + (" ..." if len(folders) > 4 else ""))
+    if plan.found:
+        out.append(f"firmware the driver names, found: {', '.join(plan.found)}")
+    out += [f"firmware: {n}" for n in plan.notes]
+    return out
+
+
+def driver_warnings(src: DriverSource, plan: "firmware.Plan | None" = None) -> list[str]:
+    """bus-independent limits seen in the driver source: firmware it loads
+    that the guest will not have"""
+    text = firmware.source_text(src.all_files())
+    call = firmware.loads_firmware(text)
+    if not call:
+        return []
+    plan = plan or firmware_plan(src)
+    if plan.names and not plan.missing:
+        return []
+    if plan.found:
+        return [f"the driver loads firmware ({call}); not found: {', '.join(plan.missing)}. If probe needs "
+                "one of them, give the folder that has it with --firmware DIR (TUI: firmware field)"]
+    shown = ", ".join(plan.names[:6]) + (f" (+{len(plan.names) - 6} more)" if len(plan.names) > 6 else "")
+    if plan.files:
+        return [f"the driver loads firmware ({call}{': ' + shown if shown else ''}); none of the named files "
+                f"was found, {len(plan.files)} files from the given folder(s) are installed"]
+    return [f"the driver loads firmware ({call}{': ' + shown if shown else ''}), but no firmware file was "
+            "found: give the folder with --firmware DIR (TUI: firmware field). Without it every request "
+            "fails, and drivers that need firmware stop in probe or at interface up"]

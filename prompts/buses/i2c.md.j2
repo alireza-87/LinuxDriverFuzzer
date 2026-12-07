@@ -1,0 +1,53 @@
+# I2C / SMBus specifics
+
+- Headers: `"hw/i2c/i2c.h"` (I2CSlave, I2CSlaveClass, `enum i2c_event`) and `"qemu/module.h"`.
+  The instance struct starts with `I2CSlave parent_obj;`; in `class_init` use
+  `I2CSlaveClass *k = I2C_SLAVE_CLASS(klass);` and set `k->event`, `k->recv`, `k->send`.
+- The device is attached as `{{ device_cmdline }}`: an I2C slave at that address on the
+  machine's SMBus controller (Intel ICH9, Linux driver `i2c-i801`). I2C has no enumeration: the
+  guest declares the device before loading the driver, as `{{ kernel_args }}` (an i2c client
+  with that name at that address), so the driver probes it with that `i2c_device_id` entry.
+  Emulate that exact variant. Do not hardcode the address: the `address` property sets it.
+- Match table of the driver:
+{% for id in facts.ids[:12] %}  - `{{ id.short() }}`
+{% endfor %}{% if facts.ids|length > 12 %}  - ... {{ facts.ids|length - 12 }} more
+{% endif %}
+- What the device sees. The controller does SMBus transactions only, each turned into I2C
+  events and bytes on the device:
+  - quick command: `event(I2C_START_SEND or I2C_START_RECV)`, `event(I2C_FINISH)`, no data;
+  - write byte/word data: `event(I2C_START_SEND)`, `send(command)`, `send(byte)` (word: low
+    byte, then high byte), `event(I2C_FINISH)`;
+  - read byte/word data: `event(I2C_START_SEND)`, `send(command)`, `event(I2C_START_RECV)`
+    (repeated start), `recv()` once (word: twice, low byte first), `event(I2C_NACK)`,
+    `event(I2C_FINISH)`;
+  - receive/send byte (no command), block read (`recv()` of the count, then the bytes) and
+    I2C block read (`recv()` of each byte).
+  So: the first `send()` after `I2C_START_SEND` is the command/register pointer; later
+  `send()`s are data written to it; `recv()` returns the next byte of the selected register
+  and advances like the real chip (auto-increment, byte order: drivers using
+  `i2c_smbus_read_word_swapped()` expect the chip's big-endian order as two received bytes).
+  `send()` returns 0 to ACK; `event()` returns 0 (non-zero NAKs a start).
+- Raw I2C transfers (`i2c_transfer`, `i2c_master_send/recv`) are not possible on this
+  controller; the driver talks SMBus (directly or through regmap).
+- There is no interrupt line (the client's irq is 0): the driver reads the device when user
+  space reads its interface (hwmon/iio/rtc/... attributes, device node) or from its own
+  polling. "Data on its own" means the values change over time: a QEMU timer updates the
+  measurements/state every 10–100 ms of virtual time, so successive reads differ.
+- Fuzz-source API on I2C: every byte the driver receives is a `recv()` return value. Pass it
+  through `VDEV_FUZZ_DATA` (measurements, samples, payload bytes) or `VDEV_FUZZ_REG`
+  (identification, configuration, status, lengths/counts) with a point name per register,
+  e.g. `return VDEV_FUZZ_DATA("reg.TEMP", byte, 1);`. No MMIO, PIO or DMA on I2C: the
+  MMIO/DMA example of the fuzz-source section above does not apply.
+- Keep all state in the device's state struct (register file, pointer, byte index; no heap
+  pointers): every fuzz testcase restores that struct from a snapshot. Reset to power-on
+  values in a reset handler registered with `device_class_set_legacy_reset(dc, x_reset)`
+  (as in the reference).
+- Do not set `dc->vmsd` (the harness saves the device's state itself).
+- Reference: a working I2C device from this exact QEMU tree. Use its includes, callbacks and
+  API patterns, not its behaviour:
+
+{% for path, code in references %}`{{ path }}`:
+```c
+{{ code }}
+```
+{% endfor %}

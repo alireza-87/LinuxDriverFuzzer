@@ -1,0 +1,59 @@
+# SDIO specifics
+
+- QEMU has no SDIO card model of its own. vdevgen provides one: derive the device from
+  `TYPE_VDEV_SDIO` (header `"hw/vdevgen/sdio.h"`, shown below). The core implements the
+  whole SDIO protocol: card initialisation (CMD0/5/3/7), CMD52 (one register byte) and CMD53
+  (byte/block transfers), function 0 (CCCR, FBR, the CIS tuples built from the class fields),
+  function enable, block sizes, and the card interrupt to the host controller. The device
+  implements only its I/O function's registers.
+- Instance struct: `VdevSdioCard parent_obj;` first. In `class_init` use
+  `VdevSdioClass *k = VDEV_SDIO_CLASS(klass);` and set the identity and callbacks:
+  `k->vendor`, `k->device` (the card's CIS MANFID, the `vendor`/`device` the driver matches),
+  `k->num_funcs`, `k->func_class[1..num_funcs]` (the `class` it matches, e.g.
+  `VDEV_SDIO_CLASS_WLAN`), `k->max_blksize` (512 unless the chip needs otherwise),
+  `k->read`, `k->write`, optionally `k->read_block` / `k->write_block` (a CMD53 transfer's
+  data in chunks: packets, FIFOs) and `k->reset` (power-on values of the device's fields).
+  Do not override the SD-bus methods in `parent_class` and do not call
+  `device_class_set_legacy_reset` (the core's reset calls `k->reset`).
+- The device is attached as `{{ device_cmdline }}`: an SD host controller (`sdhci-pci`,
+  Linux `sdhci-pci`, built in) and the card on its bus. Linux finds the card on its own,
+  reads the CIS and probes the driver for each matching function.
+- Match table of the driver:
+{% for id in facts.ids[:12] %}  - `{{ id.short() }}`
+{% endfor %}{% if facts.ids|length > 12 %}  - ... {{ facts.ids|length - 12 }} more
+{% endif %}
+  Use one entry's `vendor`/`device` (or `class`) for the identity.
+- What the device sees: `read(card, func, addr)` / `write(card, func, addr, value)` for every
+  `sdio_readb/writeb/readw/readl/...` of the driver (multi-byte accesses arrive as CMD53 byte
+  transfers: one call per byte, incrementing address), and for every byte of
+  `sdio_memcpy_fromio/toio` (incrementing address) and `sdio_readsb/writesb` (FIFO: same
+  address; `inc` is false) unless `read_block`/`write_block` are set. `func` is the function
+  number (1..num_funcs), `addr` the 17-bit register address within it.
+- Interrupts: the driver's `sdio_claim_irq` handler runs when the device calls
+  `vdev_sdio_set_irq(card, func, true)` and the driver has enabled the function's interrupt.
+  The handler reads the device's interrupt status register and clears it with a write; the
+  device then calls `vdev_sdio_set_irq(card, func, false)` (when nothing else is pending).
+  The interrupt is level-triggered: keep it asserted while the status register says so.
+- Data on its own: incoming data (received packets, events, samples) is announced by raising
+  the interrupt from a QEMU timer (every 10–100 ms of virtual time), once the driver has
+  enabled the function and its interrupt; the driver then reads it with CMD53. Responses to
+  the driver's commands come in addition to that, not instead.
+- Fuzz-source API on SDIO: data the driver reads comes from `read()` or `read_block()`.
+  In `read_block` fill the realistic bytes, then call
+  `vdev_fuzz_buf("<what>", VDEV_FUZZ_PAYLOAD, buf, len)` (packet/frame bodies) or
+  `VDEV_FUZZ_STRUCT` (headers, lengths, descriptors); in `read()` return
+  `VDEV_FUZZ_REG("reg.<NAME>", value, 1)` for status/ID/config registers and
+  `VDEV_FUZZ_DATA(...)` for data bytes. No MMIO, PIO or DMA on SDIO: the MMIO/DMA example of
+  the fuzz-source section above does not apply.
+- Keep all state in the device's state struct (registers, queues as fixed arrays with
+  indices, packet offsets; no heap pointers): every fuzz testcase restores that struct from a
+  snapshot. Timers: `timer_new_ms(QEMU_CLOCK_VIRTUAL, ...)` in `realize`.
+- Do not set `dc->vmsd` (the harness saves the device's state itself).
+- Reference: vdevgen's SDIO card core API (the only SDIO code in this QEMU tree). Follow
+  its comments exactly:
+
+{% for path, code in references %}`{{ path }}`:
+```c
+{{ code }}
+```
+{% endfor %}

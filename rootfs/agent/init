@@ -11,11 +11,21 @@
 #   vdevgen.module=<name>       kernel module of the driver under test
 #   vdevgen.settle=<sec>        wait after modprobe (default 2)
 #   vdevgen.exercise=<sec>      time each interface is exercised (default 3)
+#   vdevgen.i2c=<name>@<addr>   I2C: declare this client on the SMBus adapter
+#                               before loading the driver (I2C does not
+#                               enumerate devices)
 #
 # Report lines on the console start with "VDEVGEN:" and are parsed by the
 # host (src/vdevgen/run/report.py). Keep the format stable.
 
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+# custom kernel that uses some current syscall numbers for its own syscalls
+# (see agent/enosys.c): run all of user space with those returning ENOSYS
+if [ -s /etc/vdevgen-enosys ] && [ -z "$VDEVGEN_ENOSYS" ] && [ -x /bin/vdevgen-enosys ]; then
+    VDEVGEN_ENOSYS=$(cat /etc/vdevgen-enosys)
+    export VDEVGEN_ENOSYS
+    exec /bin/vdevgen-enosys /init "$@"
+fi
 mount -t proc proc /proc
 mount -t sysfs sysfs /sys
 mount -t devtmpfs devtmpfs /dev 2>/dev/null
@@ -25,8 +35,11 @@ mount -t tmpfs tmpfs /tmp
 mount -t debugfs debugfs /sys/kernel/debug 2>/dev/null
 mount -t tracefs tracefs /sys/kernel/tracing 2>/dev/null
 hostname vdevgen 2>/dev/null
+# modules the kernel requests itself run /sbin/modprobe outside our process
+# tree: through the same filter
+[ -n "$VDEVGEN_ENOSYS" ] && echo /sbin/vdevgen-modprobe > /proc/sys/kernel/modprobe 2>/dev/null
 
-MODE=verify; MODULE=; SETTLE=2; EXERCISE=3; KSYMS=0; FUZZLOOP=1
+MODE=verify; MODULE=; SETTLE=2; EXERCISE=3; KSYMS=0; FUZZLOOP=1; I2C=
 for arg in $(cat /proc/cmdline); do
     case "$arg" in
         vdevgen.mode=*)     MODE=${arg#*=} ;;
@@ -35,6 +48,7 @@ for arg in $(cat /proc/cmdline); do
         vdevgen.exercise=*) EXERCISE=${arg#*=} ;;
         vdevgen.ksyms=*)    KSYMS=${arg#*=} ;;     # fuzz diagnostics: dump module text symbols
         vdevgen.fuzzloop=*) FUZZLOOP=${arg#*=} ;;  # 0: no background exercise while fuzzing
+        vdevgen.i2c=*)      I2C=${arg#*=} ;;
     esac
 done
 MODU=$(echo "$MODULE" | tr - _)
@@ -43,14 +57,24 @@ T=/sys/kernel/tracing
 r() { echo "VDEVGEN:$*"; }
 
 r "BOOT kernel=$(uname -r) mode=$MODE module=$MODULE"
+[ -n "$VDEVGEN_ENOSYS" ] && r "ENOSYS syscalls=$(echo $VDEVGEN_ENOSYS | tr ' ' ,) seccomp=$(grep '^Seccomp:' /proc/$$/status | tr -dc 0-9)"
 
 # ---------------------------------------------------------------- load driver
 # our_drivers: /sys/bus/<bus>/drivers/<drv> directories owned by $MODU
 our_drivers() {
+    found=
     for drv in /sys/bus/*/drivers/*; do
         [ -L "$drv/module" ] || continue
-        [ "$(basename "$(readlink "$drv/module")")" = "$MODU" ] && echo "$drv"
+        [ "$(basename "$(readlink "$drv/module")")" = "$MODU" ] && { echo "$drv"; found=1; }
     done
+    # older kernels: some buses (e.g. SDIO before 6.x) register drivers
+    # without their module link; then ours are those that appeared when the
+    # module was loaded
+    if [ -z "$found" ] && [ -f /tmp/drivers_before ]; then
+        for drv in /sys/bus/*/drivers/*; do
+            grep -qxF "$drv" /tmp/drivers_before || echo "$drv"
+        done
+    fi
 }
 # bound_devs <drv>: device names bound to a driver directory
 bound_devs() {
@@ -61,47 +85,74 @@ bound_devs() {
     done
 }
 
+# I2C: declare the client (name@address) on the SMBus adapter; first check
+# with a quick command (no data) that something answers at the address
+if [ -n "$I2C" ]; then
+    i2c_name=${I2C%@*}; i2c_addr=$(echo "${I2C#*@}" | tr A-F a-f)
+    found=0
+    for a in /sys/bus/i2c/devices/i2c-*; do
+        grep -qi smbus "$a/name" 2>/dev/null || continue
+        n=${a##*/i2c-}
+        ack=0
+        i2cdetect -y -q "$n" "$i2c_addr" "$i2c_addr" 2>/dev/null | grep -q " ${i2c_addr#0x}" && ack=1
+        echo "$i2c_name $i2c_addr" > "$a/new_device" 2>/dev/null; nrc=$?
+        r "I2CDEV adapter=i2c-$n addr=$i2c_addr name=$i2c_name ack=$ack new_device_rc=$nrc"
+        found=1
+        break
+    done
+    [ "$found" = 1 ] || r "I2CDEV adapter=none addr=$i2c_addr name=$i2c_name ack=0"
+fi
+
+# SD/SDIO: the host controller finds a card asynchronously after boot; give
+# it a moment so the card's functions exist before the driver is loaded
+if ls /sys/class/mmc_host/mmc* >/dev/null 2>&1; then
+    i=0
+    while [ $i -lt 3 ] && ! ls /sys/bus/mmc/devices/* >/dev/null 2>&1; do
+        sleep 1; i=$((i + 1))
+    done
+fi
+
 if [ -n "$MODULE" ]; then
+    ls -d /sys/bus/*/drivers/* > /tmp/drivers_before 2>/dev/null
+    # Per-function hit counts of the module in every context (S6), with the
+    # ftrace function profiler, from the module's first load on: a ":mod:"
+    # filter written before the module exists is kept by the kernel (4.13+)
+    # and applied when the module loads. So probe is counted on the first
+    # load, and the driver's remove() is never run (a driver's remove() is
+    # not the device's business; a buggy one would crash the guest). One
+    # plain function goes into the filter first: a filter holding only a
+    # pending module would profile every kernel function until it loads.
+    prof=0
+    if [ -d "$T" ] && [ "$MODE" != fuzz ]; then
+        dummy=$(grep -m1 -E '^(__x64_)?sys_ni_syscall( |$)' $T/available_filter_functions | awk '{print $1}')
+        [ -n "$dummy" ] || dummy=$(grep -m1 -v '\[' $T/available_filter_functions | awk '{print $1}')
+        if [ -n "$dummy" ] && echo "$dummy" > $T/set_ftrace_filter 2>/dev/null &&
+           echo ":mod:$MODU" >> $T/set_ftrace_filter 2>/dev/null &&
+           echo 1 > $T/function_profile_enabled 2>/dev/null; then
+            prof=1
+        fi
+    fi
     out=$(modprobe "$MODULE" 2>&1); rc=$?
     r "MODPROBE rc=$rc msg=$(echo "$out" | tr '\n' ' ')"
     sleep 1
-    # Per-function hit counts of the module in every context (S6), with the
-    # ftrace function profiler. Module functions can only be filtered once
-    # the module is loaded, so: load, filter, enable, then re-run probe
-    # through sysfs (unbind+bind, or drivers_probe for unbound devices).
     if [ "$rc" = 0 ] && [ -d "$T" ] && [ "$MODE" != fuzz ]; then
-        # (":mod:<name>" is rejected for some module names, so list the
-        # module's traceable functions explicitly)
+        # (module functions now in the filter, besides the dummy and a
+        # still-pending ":mod:" entry; older kernels print them without [mod])
+        n=$(grep -v -e "^$dummy\$" -e '^:mod:' -e '^#' $T/set_ftrace_filter 2>/dev/null | grep -c .)
+        # the module's traceable functions: the coverage denominator (SYM)
         grep "\[$MODU\]\$" $T/available_filter_functions | awk '{print $1}' > /tmp/ffuncs
-        if [ -s /tmp/ffuncs ] && cat /tmp/ffuncs > $T/set_ftrace_filter 2>/dev/null; then
-            # unbind first (outside the measurement), then start a fresh
-            # profile and bind again: remove() is not counted as coverage
-            for drv in $(our_drivers); do
-                for d in $(bound_devs "$drv"); do
-                    r "PREBOUND dev=$d"
-                    echo "$d" > "$drv/unbind" 2>/dev/null
-                    echo "$drv $d" >> /tmp/rebind
-                done
-            done
-            echo 1 > $T/function_profile_enabled && \
-                r "PROFILE enabled functions=$(grep -c . $T/set_ftrace_filter)"
-            if [ -s /tmp/rebind ]; then
-                while read -r drv d; do
-                    echo "$d" > "$drv/bind" 2>/dev/null
-                    r "REPROBE dev=$d rc=$?"
-                done < /tmp/rebind
-            else
-                for drv in $(our_drivers); do
-                    bus=$(echo "$drv" | cut -d/ -f4)
-                    for d in /sys/bus/$bus/devices/*; do
-                        [ -e "$d/driver" ] && continue
-                        echo "$(basename "$d")" > /sys/bus/$bus/drivers_probe 2>/dev/null
-                    done
-                    r "REPROBE unbound devices on $bus"
-                done
-            fi
+        if [ "$prof" = 1 ] && [ "${n:-0}" -gt 0 ]; then
+            r "PROFILE enabled before load functions=$n"
         else
-            r "PROFILE unavailable"
+            # no pending module filter on this kernel: profile from now on
+            # (probe already ran and is not counted)
+            echo 0 > $T/function_profile_enabled 2>/dev/null
+            if [ -s /tmp/ffuncs ] && cat /tmp/ffuncs > $T/set_ftrace_filter 2>/dev/null &&
+               echo 1 > $T/function_profile_enabled 2>/dev/null; then
+                r "PROFILE enabled after load functions=$(grep -c . $T/set_ftrace_filter) (probe not counted)"
+            else
+                r "PROFILE unavailable"
+            fi
         fi
     fi
     sleep "$SETTLE"
@@ -126,6 +177,25 @@ if [ -d /sys/bus/pci/devices ]; then
 fi
 if [ -d /sys/bus/usb/devices ]; then
     lsusb 2>/dev/null | sed 's/^/VDEVGEN:LSUSB /'
+    # IDs and classes as the kernel matches them (lsusb shows no interface classes)
+    for d in /sys/bus/usb/devices/*; do
+        [ -e "$d/idVendor" ] || continue        # interfaces (1-1:1.0) have no idVendor
+        ifs=
+        for i in "$d"/"$(basename "$d")":*; do
+            [ -e "$i/bInterfaceClass" ] || continue
+            ifs="$ifs${ifs:+,}$(cat "$i/bInterfaceClass")/$(cat "$i/bInterfaceSubClass")/$(cat "$i/bInterfaceProtocol")/$(cat "$i/bInterfaceNumber")"
+        done
+        r "USBDEV dev=$(basename "$d") vendor=$(cat "$d/idVendor") product=$(cat "$d/idProduct") bcd=$(cat "$d/bcdDevice") class=$(cat "$d/bDeviceClass") subclass=$(cat "$d/bDeviceSubClass") protocol=$(cat "$d/bDeviceProtocol") ifaces=$ifs"
+    done
+fi
+
+if ls /sys/class/mmc_host/mmc* >/dev/null 2>&1; then
+    # SDIO functions as the kernel matches them (class, vendor, device)
+    for d in /sys/bus/sdio/devices/*; do
+        [ -e "$d/vendor" ] || continue
+        r "SDIODEV dev=$(basename "$d") vendor=$(cat "$d/vendor") device=$(cat "$d/device") class=$(cat "$d/class")"
+    done
+    dmesg | grep -E "mmc[0-9]+:" | tail -n 20 | sed 's/^/VDEVGEN:MMC /'
 fi
 
 # ------------------------------------------- interfaces the driver exposes
@@ -250,10 +320,21 @@ if [ "$MODE" = fuzz ]; then
     fi
     r "FUZZ-READY module=$MODULE"
     [ "$FUZZLOOP" = 0 ] && while true; do sleep 3600; done
+    # sensors (hwmon/iio): read the attributes with the shell's own `read`,
+    # no fork per value (under TCG a fork+exec costs far more than the read,
+    # and these drivers touch the device only when user space reads)
+    fast_read() {
+        for f in "$1"/*_input "$1"/in_*_raw; do
+            [ -e "$f" ] && read -r _v < "$f" 2>/dev/null
+        done
+    }
     while true; do
         while read -r sub name devname d; do
-            [ "$devname" = "-" ] && devname=
-            exercise "$sub" "$name" "$devname" "$d" >/dev/null 2>&1
+            case "$sub" in
+                hwmon|iio) fast_read "$d" ;;
+                *)  [ "$devname" = "-" ] && devname=
+                    exercise "$sub" "$name" "$devname" "$d" >/dev/null 2>&1 ;;
+            esac
         done < $IFACES
         sleep 1
     done

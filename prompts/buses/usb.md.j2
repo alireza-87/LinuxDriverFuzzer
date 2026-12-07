@@ -1,0 +1,75 @@
+# USB specifics
+
+- Headers: `"hw/usb/usb.h"` (USBDevice, USBDeviceClass, USBPacket, `usb_packet_copy()`,
+  `usb_ep_get()`, `usb_wakeup()`, request macros) and **`"hw/usb/desc.h"`** (USBDesc* descriptor
+  tables, `usb_desc_init()`, `usb_desc_handle_control()`). Write `"hw/usb/desc.h"`: the reference
+  below includes it as `"desc.h"`, which only works inside `hw/usb/`. Also `"qemu/module.h"`.
+- The device is attached as `{{ device_cmdline }}`: a USB device on its own xHCI controller
+  (full, high and super speed ports). Describe the device for the speed the real one uses
+  (`.full`, `.high` and/or `.super` in `USBDesc`; `.high` with `bcdUSB = 0x0200` for a USB 2.0
+  device).
+- Identification: `USBDesc.id` (`idVendor`, `idProduct`, `bcdDevice`) and the device/interface
+  class, subclass and protocol must match an entry of the driver's match table (the table its
+  `usb_driver` uses){% if facts.ids %}:
+{% for id in facts.ids[:12] %}  - `{{ id.short() }}`
+{% endfor %}{% if facts.ids|length > 12 %}  - ... {{ facts.ids|length - 12 }} more
+{% endif %}{% endif %}
+  Entries whose `driver_info` makes probe reject or skip the device (ignore/blacklist flags),
+  or that require firmware the guest does not have, are wrong choices; pick one that probe
+  accepts as is.
+- Descriptors (`USBDescDevice` → `USBDescConfig` → `USBDescIface` → `USBDescEndpoint`): give
+  every interface, alternate setting and endpoint the driver's probe looks for — endpoint
+  address (`USB_DIR_IN | n` for IN), transfer type (`USB_ENDPOINT_XFER_INT/BULK/ISOC`),
+  `wMaxPacketSize`, `bInterval`. Probe typically walks the endpoints and fails if one it
+  needs is missing. If the driver also claims other interfaces of the device (e.g.
+  `usb_ifnum_to_if()` + `usb_driver_claim_interface()`), describe them too.
+- `realize`: `usb_desc_create_serial(dev); usb_desc_init(dev);` and keep the IN endpoints you
+  deliver data on: `s->ep_x = usb_ep_get(dev, USB_TOKEN_IN, n);`.
+- `handle_control(dev, p, request, value, index, length, data)`: first
+  `if (usb_desc_handle_control(dev, p, request, value, index, length, data) >= 0) return;`
+  (standard requests: descriptors, SET_ADDRESS, SET_CONFIGURATION, ...). Then the class and
+  vendor requests the driver sends. `request` is `(bmRequestType << 8) | bRequest`: use the
+  macros of `usb.h` (`VendorDeviceRequest`, `VendorDeviceOutRequest`, `ClassInterfaceRequest`,
+  `ClassInterfaceOutRequest`, ...) or build the value, e.g.
+  `((USB_DIR_OUT | USB_TYPE_CLASS | USB_RECIP_DEVICE) << 8) | 0x00`.
+  OUT requests: the driver's bytes are in `data[0..length)`. IN requests: fill `data`
+  (at most `length` bytes) and set `p->actual_length`. Unsupported: `p->status = USB_RET_STALL`.
+- `handle_data(dev, p)`: dispatch on `p->pid` (`USB_TOKEN_IN` / `USB_TOKEN_OUT`) and
+  `p->ep->nr`.
+  - OUT (driver → device): `usb_packet_copy(p, buf, p->iov.size)` reads what the driver sent;
+    act on it (e.g. queue the response the real device would give).
+  - IN (device → driver): if nothing is pending, `p->status = USB_RET_NAK; return;` (the host
+    controller retries later). Otherwise build the next message into a local buffer of at most
+    `p->iov.size` bytes, pass it through the fuzz-source API, then `usb_packet_copy(p, buf, n)`.
+- Inbound data on its own (required): once the driver listens on an IN endpoint, a QEMU timer
+  queues the next message every 10–100 ms of virtual time (received packets, events, reports,
+  samples the real device would deliver unprompted) and calls `usb_wakeup(s->ep_x, 0)`, so the
+  host controller retries the NAKed IN transfer. Responses to the driver's requests (OUT
+  transfers, control requests) come in addition, not instead: a device that only answers
+  requests stays silent while the driver waits, so its data path is never exercised.
+- Produce unsolicited IN data only while the driver is listening on that endpoint: set a flag
+  when you NAK an IN request there, and clear it (dropping what is still queued for that
+  endpoint) in `uc->ep_stopped(dev, ep)`, which the host controller calls when the driver
+  cancels its transfers (interface closed, driver unbound). Data still queued when the driver
+  reopens completes its very first transfer at once, before many drivers are ready for it
+  (they then stop reading that endpoint).
+- **No MMIO, PIO or DMA on USB**: the MMIO/DMA example of the fuzz-source section above does not
+  apply. Here every byte the driver receives is IN data: interrupt, bulk and isochronous IN
+  transfers and control IN responses. Each goes through `vdev_fuzz_buf()` on the local buffer
+  right before `usb_packet_copy()` (PAYLOAD for data the driver consumes: events, packets,
+  reports, samples; STRUCT for status/length/ID responses to control requests). The standard
+  descriptors answered by `usb_desc_handle_control()` stay as they are.
+- Keep all device state in the device's state struct, including the queue of pending IN
+  messages (fixed-size arrays, no heap pointers): every fuzz testcase restores that struct from
+  a snapshot. Never return `USB_RET_ASYNC` and never keep a `USBPacket *` beyond the call that
+  got it: answer each packet at once (data, NAK or STALL).
+- `handle_reset`: back to power-on state (empty queues, default configuration values).
+- Do not set `dc->vmsd` (the harness saves the device's state itself).
+- Reference: a minimal, working USB device from this exact QEMU tree. Use its includes (but
+  `"hw/usb/desc.h"`), descriptor tables and API patterns, not its behaviour:
+
+{% for path, code in references %}`{{ path }}`:
+```c
+{{ code }}
+```
+{% endfor %}

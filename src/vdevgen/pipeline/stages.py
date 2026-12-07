@@ -68,6 +68,7 @@ class Evaluation(BaseModel):
     data_path_hits: dict[str, int] = Field(default_factory=dict)
     fuzz_points: dict[str, dict] = Field(default_factory=dict)
     kernel_issues: list[str] = Field(default_factory=list)
+    crash: str = ""          # the target was reached, then the guest kernel died (runner)
 
 
 def _driver_dmesg(rep: GuestReport, facts: DriverFacts, limit: int = 60) -> str:
@@ -83,6 +84,29 @@ def _driver_dmesg(rep: GuestReport, facts: DriverFacts, limit: int = 60) -> str:
              if any(k and k in l for k in keys)
              or re.search(r"(probe|fail|error|timeout|BUG|WARNING|Call Trace|RIP:)", l, re.I)]
     return "\n".join(lines[-limit:])
+
+
+def crash_context(rep: GuestReport, facts: DriverFacts, first_fatal: str, limit: int = 40,
+                  serial: str = "") -> str:
+    """the driver's kernel messages before the guest's first fatal problem,
+    repeated lines collapsed ("... (x74)"): what the device made the driver
+    do before the crash"""
+    # the agent's kernel log, or (it died before sending it) the console's
+    src = rep.dmesg or "\n".join(l for l in serial.splitlines() if l.startswith("[") and "VDEVGEN:" not in l)
+    lines = [l for l in src.splitlines() if "command line" not in l.lower()]
+    stamp = first_fatal.split("]", 1)[0]
+    end = next((i for i, l in enumerate(lines) if l.split("]", 1)[0] == stamp), len(lines))
+    keys = {facts.module, facts.module.replace("-", "_"), facts.driver_struct_name or "", *rep.bound} - {""}
+    picked = [l for l in lines[:end] if any(k in l for k in keys)
+              or re.search(r"(fail|error|timeout|unexpected|invalid|malicious|WARNING|Bluetooth|hci\d)", l, re.I)]
+    out: list[tuple[str, int]] = []
+    for l in picked:
+        text = l.split("] ", 1)[-1]
+        if out and out[-1][0] == text:
+            out[-1] = (text, out[-1][1] + 1)
+        else:
+            out.append((text, 1))
+    return "\n".join(t + (f"   (x{n})" if n > 1 else "") for t, n in out[-limit:])
 
 
 def _hits_summary(rep: GuestReport, facts: DriverFacts) -> str:
@@ -117,12 +141,28 @@ def evaluate(rep: GuestReport, serial: str, facts: DriverFacts, bus: BusPlugin,
         return ev
     ev.reached = Stage.S2_BOOT
 
+    # the guest died (kernel oops in the driver's code, a hang) before the
+    # agent reported: what is missing from the report says nothing about the
+    # device, so say what happened instead of "not enumerated"
+    if not rep.finished and rep.kernel_issues and not (rep.sdiodevs or rep.usbdevs or rep.i2cdevs or rep.lspci):
+        ev.failed = Stage.S3_ENUM
+        tail = [l for l in serial.splitlines() if l.strip()][-40:]
+        ev.details = ("The guest kernel crashed (or hung) while the driver ran, before the test agent could "
+                      "report the device: nothing below says the device was not found. The kernel's report is "
+                      "listed under kernel problems. The last console lines:\n```\n" + "\n".join(tail)[-3000:]
+                      + "\n```")
+        ev.hints.append("Find the driver function in the crash's call trace and the device response that "
+                        "led there (a status/length/ID the driver trusted); fix that in the device so the "
+                        "driver takes its normal path.")
+        return ev
+
     # S3 -----------------------------------------------------------------
     ok, info = bus.enumerated(rep, facts)
     if not ok:
         ev.failed = Stage.S3_ENUM
+        title, view = bus.enumeration_view(rep)
         ev.details = (f"The device was not enumerated with IDs the driver matches. {info}\n"
-                      f"lspci -nnk:\n```\n" + "\n".join(rep.lspci[:40]) + "\n```")
+                      f"{title}:\n```\n" + "\n".join(view[:40]) + "\n```")
         return ev
     ev.reached = Stage.S3_ENUM
 

@@ -81,35 +81,94 @@ def drivers(query: str = typer.Argument("", help="substring of module name/path/
 
 @app.command()
 def analyze(module: Optional[str] = typer.Option(None, "--module", "-m", help="in-tree module name"),
-            path: Optional[Path] = typer.Option(None, "--path", "-p", help="custom driver project/file")) -> None:
+            path: Optional[Path] = typer.Option(None, "--path", "-p", help="custom driver project/file"),
+            kernel_src: Optional[Path] = typer.Option(None, "--kernel-src", "-k",
+                help="a Linux source tree instead of the shared one (another version, a vendor kernel): "
+                     "for -p, the tree the driver is built for; for -m, the tree the module is taken from. "
+                     "vdevgen builds and boots a copy of it, starting from its .config"),
+            firmware: list[Path] = typer.Option([], "--firmware", "-F",
+                help="a folder of firmware files installed into the guest's /lib/firmware (repeatable)"),
+            no_fw_search: bool = typer.Option(False, "--no-firmware-search",
+                help="don't look for the firmware files the driver names next to a custom driver project")) -> None:
     """Print the deterministic analysis of a driver."""
     from .analysis.facts import analyze as an
     from .config import linux_src
     from .pipeline.runner import resolve_driver
-    spec = _driver_spec(module, path)
-    facts = an(resolve_driver(spec), linux_src())
+    spec = _with_firmware(_driver_spec(module, path, kernel_src), firmware, no_fw_search)
+    facts = an(resolve_driver(spec), Path(spec.kernel_src) if spec.kernel_src else linux_src())
     for l in facts.summary_lines():
         con.print(l, markup=False)
     con.print(f"data path functions: {facts.data_path_functions()}", markup=False)
+    from .buses import registry as buses
+    from .pipeline.runner import driver_warnings, firmware_lines, firmware_plan
+    src = resolve_driver(spec)
+    plan = firmware_plan(src, spec)
+    for l in firmware_lines(plan):
+        con.print(l, markup=False)
+    ws = driver_warnings(src, plan)
+    if facts.bus:
+        try:
+            ws = buses.get(facts.bus).warnings(facts) + ws
+        except KeyError:
+            pass
+    for w in ws:
+        con.print(f"WARNING: {w}", markup=False, style="yellow")
 
 
-def _driver_spec(module: Optional[str], path: Optional[Path]):
+def _with_firmware(spec, firmware: list[Path], no_search: bool):
+    for f in firmware:
+        if not f.expanduser().is_dir():
+            raise typer.BadParameter(f"--firmware: no folder {f}")
+    spec.firmware = [str(f.expanduser().resolve()) for f in firmware]
+    spec.firmware_auto = not no_search
+    return spec
+
+
+def _driver_spec(module: Optional[str], path: Optional[Path], kernel_src: Optional[Path] = None):
     from .analysis import kernel_index as ki
+    from .build import ktree
     from .pipeline.models import DriverSpec
     if path:
-        return DriverSpec(kind="custom", path=str(path.resolve()), module=module)
+        ks = None
+        if kernel_src:
+            ks = kernel_src.expanduser().resolve()
+            try:
+                ver = ktree.source_version(ks)
+            except (OSError, ValueError) as e:
+                raise typer.BadParameter(f"--kernel-src: {e}")
+            con.print(f"kernel source: {ks} (Linux {ver})", markup=False)
+        return DriverSpec(kind="custom", path=str(path.resolve()), module=module,
+                          kernel_src=str(ks) if ks else None)
     if not module:
         raise typer.BadParameter("give --module (in-tree) or --path (custom)")
-    hits = [d for d in ki.load_index() if d.module == module]
+    ks = None
+    if kernel_src:
+        ks = kernel_src.expanduser().resolve()
+        try:
+            con.print(f"kernel source: {ks} (Linux {ktree.source_version(ks)})", markup=False)
+        except (OSError, ValueError) as e:
+            raise typer.BadParameter(f"--kernel-src: {e}")
+    idx = ki.load_index(root=ks) if ks else ki.load_index()
+    hits = [d for d in idx if d.module == module]
     if not hits:
-        raise typer.BadParameter(f"no in-tree driver module named {module!r} (try `vdevgen drivers`)")
+        raise typer.BadParameter(f"no in-tree driver module named {module!r}"
+                                 + (f" in {ks}" if ks else "") + " (try `vdevgen drivers`)")
     d = hits[0]
-    return DriverSpec(kind="intree", module=d.module, rel_dir=d.rel_dir, kconfig=d.kconfig, files=d.files)
+    return DriverSpec(kind="intree", module=d.module, rel_dir=d.rel_dir, kconfig=d.kconfig, files=d.files,
+                      kernel_src=str(ks) if ks else None)
 
 
 @app.command()
 def run(module: Optional[str] = typer.Option(None, "--module", "-m", help="in-tree module name"),
         path: Optional[Path] = typer.Option(None, "--path", "-p", help="custom driver project dir or .c file"),
+        kernel_src: Optional[Path] = typer.Option(None, "--kernel-src", "-k",
+                help="a Linux source tree instead of the shared one (another version, a vendor kernel): "
+                     "for -p, the tree the driver is built for; for -m, the tree the module is taken from. "
+                     "vdevgen builds and boots a copy of it, starting from its .config"),
+        firmware: list[Path] = typer.Option([], "--firmware", "-F",
+                help="a folder of firmware files installed into the guest's /lib/firmware (repeatable)"),
+        no_fw_search: bool = typer.Option(False, "--no-firmware-search",
+                help="don't look for the firmware files the driver names next to a custom driver project"),
         backend: str = typer.Option("claude", "--backend", "-b", help="claude | ollama"),
         model: str = typer.Option(..., "--model", help="model name (see `vdevgen models`)"),
         iterations: int = typer.Option(None, "--iterations", "-n"),
@@ -127,7 +186,7 @@ def run(module: Optional[str] = typer.Option(None, "--module", "-m", help="in-tr
             opts[k] = json.loads(v)       # numbers, true/false, lists
         except json.JSONDecodeError:
             opts[k] = v                   # plain strings (effort=high)
-    cfg = RunConfig(driver=_driver_spec(module, path), backend=backend, model=model, options=opts, arch=arch,
+    cfg = RunConfig(driver=_with_firmware(_driver_spec(module, path, kernel_src), firmware, no_fw_search), backend=backend, model=model, options=opts, arch=arch,
                     max_iterations=iterations or s.run.max_iterations, target_stage=target or s.run.target_stage,
                     require_fuzz_hooks=s.run.require_fuzz_hooks, source_budget_tokens=s.prompt.source_budget_tokens,
                     vm_timeout_s=s.run.vm_timeout_s, label=label)
@@ -241,10 +300,19 @@ def fuzz(run_id: str = typer.Argument(..., help="run id (directory name under ru
 
 @app.command("fuzz-scopes")
 def fuzz_scopes(filter: str = typer.Argument("", help="substring of the directory"),
-                arch: str = typer.Option("x86_64")) -> None:
+                arch: str = typer.Option("x86_64"),
+                run: str = typer.Option("", "--run", help="a run id: its kernel (a custom driver's own "
+                                                          "tree); default: the shared kernel")) -> None:
     """Kernel source directories (subsystems) a fuzz campaign can cover."""
+    from .build import ktree
     from .fuzz import kscope
-    idx = kscope.ensure_index(arch, log=con.print)
+    tree = None
+    if run:
+        rd = paths().runs / run
+        if not rd.is_dir():
+            raise typer.BadParameter(f"no run {run}")
+        tree = ktree.for_run(rd, arch).as_flavor("fuzz")     # scopes are of the fuzz kernel
+    idx = kscope.ensure_index(arch, log=con.print, tree=tree)
     rows = [e for e in kscope.catalog(idx) if filter in e["dir"]]
     for e in rows:
         mods = f"  modules: {', '.join(e['modules'])}" if e["modules"] else ""
@@ -292,3 +360,219 @@ def fuzz_status(run_id: str = typer.Argument(..., help="run id"),
 
 if __name__ == "__main__":
     app()
+
+
+# ------------------------------------------------------------- benchmark
+bench_app = typer.Typer(add_completion=False, no_args_is_help=True,
+                        help="Benchmark: how many drivers get a working LLM-generated device (no fuzzing).")
+app.add_typer(bench_app, name="bench")
+
+
+def _parse_opts(option: list[str]) -> dict:
+    opts = {}
+    for kv in option:
+        k, _, v = kv.partition("=")
+        try:
+            opts[k] = json.loads(v)       # numbers, true/false, lists
+        except json.JSONDecodeError:
+            opts[k] = v                   # plain strings (effort=high)
+    return opts
+
+
+def _bench_events(total_label: str):
+    """console printer for benchmark events"""
+    def ev(kind, data):
+        if kind == "log" and "bench_key" not in data:
+            con.print(data["line"], markup=False, highlight=False)
+        elif kind == "driver_started":
+            con.print(f"\n[bold]── [{data['i']}/{data['n']}] {escape(data['label'])}[/]  [dim]{escape(data['key'])}[/]")
+        elif kind == "stage" and data.get("status") in ("ok", "fail") and data.get("stage") != "llm":
+            color = "green" if data["status"] == "ok" else "red"
+            con.print(f"   [{color}]#{data['iteration']} {data['stage']:<11} {data['status']}[/] "
+                      f"{escape(str(data.get('info', ''))[:100])}", highlight=False)
+        elif kind == "log" and data["line"].startswith(("NOT ELIGIBLE", "ERROR", "WARNING")):
+            con.print(f"   {escape(data['line'][:300])}", highlight=False)
+        elif kind == "driver_done":
+            r = data["result"]
+            color = {"working": "green", "failed": "red", "not_eligible": "yellow"}.get(r.outcome, "magenta")
+            con.print(f"   [bold {color}]{r.outcome}[/] best {r.best_stage_name}"
+                      + (f", working at iteration {r.success_iteration}" if r.success_iteration else "")
+                      + (f" — {escape(r.reason[:200])}" if r.reason and r.outcome != "working" else ""))
+        elif kind == "bench_done":
+            c = data["counts"]
+            att = c["working"] + c["failed"]
+            con.print(f"\n[bold]{total_label}: {c['working']}/{att} attempted drivers working"
+                      + (f" ({c['working'] / att:.0%})" if att else "") + f"[/]; not eligible {c['not_eligible']}, "
+                      f"error {c['error']}, cancelled {c['cancelled']}, pending {c['pending']}")
+            con.print(f"report: {data['report']}")
+    return ev
+
+
+def _run_bench(name: str) -> None:
+    import signal
+    import threading
+    from .bench import suite
+    cancel = threading.Event()
+
+    def stop(*_):
+        if cancel.is_set():
+            raise KeyboardInterrupt
+        con.print("\n[yellow]stopping after the current step (Ctrl+C again to abort now); "
+                  f"resume with: vdevgen bench resume {name}[/]")
+        cancel.set()
+        from .llm.base import kill_children
+        kill_children()
+    signal.signal(signal.SIGINT, stop)
+    try:
+        res = suite.run(name, on_event=_bench_events(name), cancel=cancel)
+    except (RuntimeError, ValueError, OSError) as e:
+        con.print(f"[red]benchmark stopped:[/] {escape(str(e))}")
+        con.print(f"fix it, then: vdevgen bench resume {name}")
+        raise typer.Exit(2)
+    c = suite.counts(suite.load_spec(name), res)
+    raise typer.Exit(0 if c["error"] == 0 and c["pending"] == 0 and c["cancelled"] == 0 else 1)
+
+
+@bench_app.command("run")
+def bench_run(
+        module: list[str] = typer.Option([], "--module", "-m",
+                                         help="kernel-tree module (repeatable; also rel_dir/module)"),
+        modules_file: Optional[Path] = typer.Option(None, "--modules-file", help="file with one module per line"),
+        search: str = typer.Option("", "--search", help="every kernel-tree driver whose module, path or "
+                                                        "CONFIG_ symbol contains this (with --all)"),
+        bus: str = typer.Option("", "--bus", help="kernel-tree drivers of this bus only: pci, usb, i2c, sdio..."),
+        all_: bool = typer.Option(False, "--all", help="take every kernel-tree driver matching --search/--bus"),
+        limit: int = typer.Option(0, "--limit", help="at most this many drivers (0: no limit)"),
+        folder: Optional[Path] = typer.Option(None, "--dir", "-d",
+                                              help="a folder whose subfolders (and .c files) are driver projects"),
+        kernel_src: Optional[Path] = typer.Option(None, "--kernel-src", "-k",
+                                                  help="a custom Linux source tree for every driver (built once)"),
+        firmware: list[Path] = typer.Option([], "--firmware", "-F",
+                help="a folder of firmware files installed into the guest's /lib/firmware (repeatable)"),
+        no_fw_search: bool = typer.Option(False, "--no-firmware-search",
+                help="don't look for the firmware files the driver names next to a custom driver project"),
+        backend: str = typer.Option("claude", "--backend", "-b", help="claude | ollama | replay"),
+        model: str = typer.Option(..., "--model", help="model name (see `vdevgen models`); replay: a file, "
+                                                       "{module} is replaced by each driver's module"),
+        iterations: int = typer.Option(None, "--iterations", "-n"),
+        target: str = typer.Option(None, help="target stage = a working device (default S6_DATA)"),
+        option: list[str] = typer.Option([], "--opt", "-o", help="backend option key=value (num_ctx=65536, effort=high, think=false)"),
+        budget: int = typer.Option(None, "--budget", help="driver source budget in tokens"),
+        arch: str = "x86_64",
+        name: str = typer.Option("", "--name", help="benchmark name (default: timestamp + model)"),
+        dry_run: bool = typer.Option(False, "--dry-run", help="list the drivers, don't run")) -> None:
+    """Run the generate/build/boot/verify loop on many drivers; writes a Markdown report."""
+    from .bench import suite
+    from .build import ktree
+    s = settings()
+    ks = None
+    if kernel_src:
+        ks = kernel_src.expanduser().resolve()
+        try:
+            con.print(f"kernel source: {ks} (Linux {ktree.source_version(ks)})", markup=False)
+        except (OSError, ValueError) as e:
+            raise typer.BadParameter(f"--kernel-src: {e}")
+    if folder:
+        if module or modules_file or all_ or search or bus:
+            raise typer.BadParameter("--dir takes driver projects from the folder; don't mix it with kernel drivers")
+        if not folder.is_dir():
+            raise typer.BadParameter(f"--dir: no folder {folder}")
+        drivers = suite.drivers_from_folder(folder, str(ks) if ks else None)
+        source = "folder"
+    else:
+        drivers = _bench_kernel_drivers(module, modules_file, search, bus, all_, ks)
+        source = "kernel"
+    for d in drivers:
+        _with_firmware(d.spec, firmware, no_fw_search)
+    if limit:
+        drivers = drivers[:limit]
+    if not drivers:
+        raise typer.BadParameter("no drivers selected (use -m, --modules-file, --all with --search/--bus, or --dir)")
+    if target and target not in Stage_names():
+        raise typer.BadParameter(f"--target: one of {', '.join(Stage_names())}")
+    spec = suite.BenchSpec(
+        name=name or suite.new_name(f"{backend}-{model.rsplit('/', 1)[-1]}"), created=__import__("datetime").datetime.now(),
+        source=source, folder=str(folder.expanduser().resolve()) if folder else None,
+        kernel_src=str(ks) if ks else None, backend=backend, model=model, options=_parse_opts(option), arch=arch,
+        max_iterations=iterations or s.run.max_iterations, target_stage=target or s.run.target_stage,
+        source_budget_tokens=budget or s.prompt.source_budget_tokens,
+        require_fuzz_hooks=s.run.require_fuzz_hooks, vm_timeout_s=s.run.vm_timeout_s, drivers=drivers)
+    con.print(f"[bold]{len(drivers)} drivers × up to {spec.max_iterations} LLM iterations[/] "
+              f"({backend}:{model}, target {spec.target_stage})")
+    for d in drivers[:40]:
+        con.print(f"  {d.label:<24} [dim]{escape(d.key)}[/]")
+    if len(drivers) > 40:
+        con.print(f"  ... and {len(drivers) - 40} more")
+    if dry_run:
+        return
+    if suite.bench_dir(spec.name).exists():
+        raise typer.BadParameter(f"benchmark {spec.name} exists: resume it with `vdevgen bench resume {spec.name}`")
+    d = suite.save_spec(spec)
+    con.print(f"benchmark [bold]{spec.name}[/] ({d})")
+    _run_bench(spec.name)
+
+
+def Stage_names() -> list[str]:
+    from .pipeline.stages import Stage
+    return [s.name for s in Stage if s.name != "NONE"]
+
+
+def _bench_kernel_drivers(module, modules_file, search, bus, all_, ks):
+    from .analysis import kernel_index as ki
+    from .bench import suite
+    idx = ki.load_index(root=ks, progress=None) if ks else ki.load_index()
+    want = list(module)
+    if modules_file:
+        want += [l.split("#")[0].strip() for l in modules_file.read_text().splitlines() if l.split("#")[0].strip()]
+    out = []
+    for m in want:
+        hits = [d for d in idx if m in (d.module, d.key, d.module.replace("_", "-"), d.module.replace("-", "_"))]
+        if not hits:
+            raise typer.BadParameter(f"no kernel-tree driver module named {m!r} (try `vdevgen drivers {m}`)")
+        out.append(hits[0])
+    if all_ or ((search or bus) and not want):
+        out += ki.search(idx, search, bus or None, limit=100000)
+    elif search or bus:
+        out = [d for d in out if (not bus or d.bus == bus)]
+    return suite.drivers_from_index(out, str(ks) if ks else None)
+
+
+@bench_app.command("resume")
+def bench_resume(name: str = typer.Argument(..., help="benchmark name (vdevgen bench list)")) -> None:
+    """Continue a benchmark: drivers without a result, or that ended in error/cancelled."""
+    from .bench import suite
+    spec = suite.load_spec(name)
+    todo = suite.pending(spec, suite.load_results(name))
+    con.print(f"[bold]{name}[/]: {len(todo)} of {len(spec.drivers)} drivers to run")
+    _run_bench(name)
+
+
+@bench_app.command("report")
+def bench_report(name: str = typer.Argument(...),
+                 show: bool = typer.Option(False, "--show", help="print the report")) -> None:
+    """(Re)write a benchmark's report.md and results.csv from its saved results."""
+    from .bench import report
+    p = report.write(name)
+    if show:
+        from rich.markdown import Markdown
+        con.print(Markdown(p.read_text()))
+    con.print(f"report: {p}")
+
+
+@bench_app.command("list")
+def bench_list() -> None:
+    """Benchmarks with their results so far."""
+    from .bench import suite
+    t = Table("benchmark", "drivers", "LLM", "working", "failed", "n/elig", "error", "todo", "rate")
+    t.columns[0].no_wrap = True
+    for n in suite.list_benches():
+        try:
+            spec = suite.load_spec(n)
+        except Exception:
+            continue
+        c = suite.counts(spec, suite.load_results(n))
+        r = suite.success_rate(c)
+        t.add_row(n, str(len(spec.drivers)), f"{spec.backend}:{spec.model}", str(c["working"]), str(c["failed"]),
+                  str(c["not_eligible"]), str(c["error"]), str(c["pending"] + c["cancelled"]),
+                  f"{r:.0%}" if r is not None else "–")
+    con.print(t)

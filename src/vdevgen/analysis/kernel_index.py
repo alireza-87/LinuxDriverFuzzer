@@ -34,12 +34,21 @@ class KernelDriver(BaseModel):
         return f"{self.rel_dir}/{self.module}"
 
 
-def _cache_file() -> Path:
-    return paths().cache / f"drivers-linux-{settings().versions.linux}.json"
+def _cache_file(root: Path | None = None) -> Path:
+    # keyed by the bus plugins and their detection rules too: a new bus (or
+    # a changed rule) reclassifies drivers
+    import hashlib
+    sig = repr(sorted((n, p.registration) for n, p in registry.PLUGINS.items()))
+    h = hashlib.sha1(sig.encode()).hexdigest()[:8]
+    if root is None:
+        return paths().cache / f"drivers-linux-{settings().versions.linux}-{h}.json"
+    # another tree (a custom kernel): keyed by its path too
+    t = hashlib.sha1(str(Path(root).resolve()).encode()).hexdigest()[:8]
+    return paths().cache / f"drivers-{Path(root).name}-{t}-{h}.json"
 
 
-def build_index(progress=None) -> list[KernelDriver]:
-    root = linux_src()
+def build_index(progress=None, root: Path | None = None) -> list[KernelDriver]:
+    root = Path(root) if root else linux_src()
     out: list[KernelDriver] = []
     for top in SCAN_ROOTS:
         for mk in sorted((root / top).rglob("Makefile")):
@@ -86,11 +95,12 @@ def _dedupe(drivers: list[KernelDriver]) -> list[KernelDriver]:
     return list(by_key.values())
 
 
-def load_index(rebuild: bool = False, progress=None) -> list[KernelDriver]:
-    cf = _cache_file()
+def load_index(rebuild: bool = False, progress=None, root: Path | None = None) -> list[KernelDriver]:
+    """the driver index of the shared kernel tree, or of `root` (a custom tree)"""
+    cf = _cache_file(root)
     if cf.is_file() and not rebuild:
         return _dedupe([KernelDriver(**d) for d in json.loads(cf.read_text())])
-    idx = _dedupe(build_index(progress))
+    idx = _dedupe(build_index(progress, root))
     cf.parent.mkdir(parents=True, exist_ok=True)
     cf.write_text(json.dumps([d.model_dump() for d in idx]))
     return idx

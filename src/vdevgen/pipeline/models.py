@@ -16,6 +16,11 @@ class DriverSpec(BaseModel):
     kconfig: str | None = None        # intree
     files: list[str] = Field(default_factory=list)  # intree, relative to rel_dir
     path: str | None = None           # custom: project dir or .c file
+    kernel_src: str | None = None     # a Linux source tree instead of the shared one
+                                      # (built and booted; custom drivers, or -m from that tree)
+    firmware: list[str] = Field(default_factory=list)   # folders installed into /lib/firmware
+    firmware_auto: bool = True        # custom drivers: look for the named firmware files
+                                      # in the project and its parent folder
 
 
 class RunConfig(BaseModel):
