@@ -5,8 +5,9 @@ from dataclasses import dataclass
 from typing import Callable
 
 from .. import dockerenv
-from ..config import buildroot_src, linux_build, paths, qemu_build, qemu_src, rootfs_build, settings
+from ..config import buildroot_src, paths, qemu_build, qemu_src, rootfs_build, settings
 from . import kernel, qemu
+from .ktree import FLAVORS, default
 
 
 @dataclass
@@ -36,8 +37,12 @@ def steps(arch: str = "x86_64") -> list[Step]:
             return qemu.build(log=log).ok
 
     def kernel_step(log):
+        # both flavors: gen boots the device runs, fuzz (KASAN, KCOV) is indexed below
         with kernel.lock(arch):
-            return kernel.build(arch, log=log).ok
+            return all(kernel.build(arch, log=log, tree=default(arch, f)).ok for f in FLAVORS)
+
+    def kernel_done() -> bool:
+        return all(kernel.is_built(arch, default(arch, f)) for f in FLAVORS)
 
     def rootfs_step(log):
         return dockerenv.script("rootfs-build.sh", arch, p.to_container(buildroot_src()),
@@ -66,7 +71,7 @@ def steps(arch: str = "x86_64") -> list[Step]:
         Step(f"fetch buildroot {v.buildroot}", lambda: (buildroot_src() / ".vdevgen-extracted").exists(),
              _fetch(f"buildroot-{v.buildroot}", v.buildroot_url)),
         Step(f"build qemu {v.qemu}", lambda: (qemu_build() / "qemu-system-x86_64").exists(), qemu_step),
-        Step(f"build linux {v.linux} ({arch})", lambda: (linux_build(arch) / "kernelrelease").exists(), kernel_step),
+        Step(f"build linux {v.linux} ({arch})", kernel_done, kernel_step),
         Step(f"build rootfs ({arch})", lambda: (rootfs_build(arch) / "images" / "rootfs.cpio.gz").exists(), rootfs_step),
         Step("index kernel drivers", lambda: ki._cache_file().exists(), index_step),
         Step(f"index kernel code by subsystem ({arch}, fuzz coverage)", kcode_done, kcode_step),
