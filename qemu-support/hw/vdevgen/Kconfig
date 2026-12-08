@@ -1,0 +1,7 @@
+# vdevgen bridge for generated SPI / platform devices (vdevgen-bridge.c):
+# brings in the SSI (SPI) bus core, which the x86 machines don't use otherwise
+config VDEVGEN_BRIDGE
+    bool
+    default y
+    depends on PCI
+    select SSI

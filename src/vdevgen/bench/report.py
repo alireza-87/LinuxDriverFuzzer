@@ -198,6 +198,20 @@ def render(spec: BenchSpec, results: dict[str, BenchResult]) -> str:
           f"{_dur(r.seconds) if r.seconds else ''} | {('`' + r.run_id + '`') if r.run_id else ''} |")
     w("")
 
+    ph = [r for r in rows if r and r.placeholder_firmware]
+    if ph:
+        w("## Placeholder firmware")
+        w("")
+        w("These drivers requested firmware files found nowhere; they ran with zero-filled placeholders "
+          "under those names (the generated device accepts any upload). A driver that checks the content "
+          "may behave differently with the real files.")
+        w("")
+        for r in ph:
+            w(f"- **{_cell(r.label)}** ({OUTCOME_TEXT.get(r.outcome, r.outcome)}): "
+              + _cell(", ".join(r.placeholder_firmware[:8])
+                      + (f" (+{len(r.placeholder_firmware) - 8} more)" if len(r.placeholder_firmware) > 8 else "")))
+        w("")
+
     for outcome, title in [("failed", "Why drivers failed"), ("not_eligible", "Not eligible"),
                            ("error", "Errors"), ("cancelled", "Cancelled")]:
         sel = [r for r in rows if r and r.outcome == outcome]

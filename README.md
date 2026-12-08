@@ -147,18 +147,41 @@ pytest -q tests                    # units + TUI smoke; the e2e tests need Docke
        a folder as it is.
 
      `vdevgen analyze` lists what will be installed and from where, and warns about names
-     that were not found. A name the driver asks for that the guest still lacks is told to
-     the LLM. If probe stops on missing firmware and the device can't change that (no
-     firmware found at all, or the same result twice), the run stops early with status
-     `blocked` instead of spending its iterations. In a benchmark that counts as not
-     eligible, with its tokens. Firmware removes that wall, but the device must still model
-     the firmware download handshake.
+     that were not found.
+
+     *Placeholder firmware* (on by default; TUI: Options → Placeholder firmware;
+     `--no-placeholder-firmware`): a file the driver names that is found nowhere is
+     installed as a 64 KiB zero-filled placeholder under that name, so
+     `request_firmware()` succeeds and the driver goes on to upload it to the generated
+     device, which accepts any content. Names the driver builds at run time are added
+     between iterations from the guest's `Direct firmware load for X failed` lines (an
+     extra cpio archive appended to the initrd; the fuzz campaign's initrd gets them from
+     `<run>/firmware`). Real files always win. The run summary, the TUI result line and
+     the benchmark report (section *Placeholder firmware*) say which drivers ran with
+     placeholders. A driver that checks the content (header, checksum, size) can still
+     reject one: when two different devices fail the same way and the driver logs a
+     firmware problem, the run stops with status `blocked` (in a benchmark: not
+     eligible), and the real files are needed (`--firmware DIR`). With placeholders off,
+     a missing file the device can't work around stops the run the same way. In a
+     benchmark this means drivers that used to stop early as not eligible now run their
+     iterations (and spend tokens) with placeholders; turn the switch off to keep the old
+     behaviour.
    - *Benchmark: many drivers*: tick any number of kernel-tree drivers (search and bus filter;
-     the selection survives both; **Select shown**, **Clear all**), optionally from another
+     the selection survives both; **Select shown**, **Clear all**). **Random** with a number N
+     selects N random drivers among those the list shows (the current search and bus); picks
+     made under another filter stay, so a sample per bus is: bus *i2c*, N, **Random**, then
+     *pci*, **Random**, and so on. Pressing it again draws that filter's sample anew. Optionally from another
      kernel source tree (**Load tree** lists its drivers), or pick a folder whose subfolders
      are driver projects. **Start ▶** then runs the benchmark with the LLM settings below; the
      **Benchmark** tab shows progress per driver and the final report, and lists earlier
      benchmarks (**Resume** continues an interrupted one). See [Benchmark](#benchmark).
+   - *Output* (optional): a folder (typed, or **Browse…**) for everything new: each run gets
+     its own folder in it (with its fuzz campaigns and fuzz kernel), benchmarks go to
+     `<folder>/benchmarks`. Empty: `runs/` and `benchmarks/` of the project. **Runs…** and the
+     Benchmark tab list the current folder only; the field is not remembered, so enter it again
+     after a restart to resume a benchmark there. The CLI takes the same folder from the
+     environment: `VDEVGEN_RUNS=<folder> VDEVGEN_BENCHMARKS=<folder>/benchmarks vdevgen …`.
+     It can't contain the project or `work/` (kernel builds stay in `work/`).
 2. **LLM.**
    - *Claude Code CLI*: pick from the model list, or type any model name.
    - *Ollama*: the list is whatever `ollama list` returns.
@@ -212,6 +235,16 @@ vdevgen fuzz-status <run-id>                # campaigns, execs, crashes
 | S5_IFACE | the driver's interface appears (net device, `/dev` node, hwmon, input, ...) |
 | S6_DATA | data reaches user space *and* at least one PAYLOAD fuzz point was hit. Data checks exist for net, input, hwmon, iio, block, rtc, char/misc/tty and bluetooth (HCI packets captured by `hcidump` on a raw HCI socket). For other interfaces the run's target is lowered to S5 automatically |
 
+If QEMU itself dies at S2 (a crash in the generated device, often in a handler the guest's
+driver triggers during boot), vdevgen re-runs that boot once under gdb. The model then gets
+the signal, the backtrace and its own source lines at the crashing frame, instead of an empty
+console (`iter-NN/qemu-crash.txt`).
+
+The prompt's driver-source budget is an estimate (~3.5 characters per token). Dense source
+such as register tables can need twice as many tokens. When a backend reports the real prompt
+size and it leaves less than a third of `num_ctx` for the answer, the next iterations re-trim
+the source with the measured ratio (logged as "driver source trimmed").
+
 Each run also records:
 
 - **coverage**: driver functions that ran, out of the driver's traceable functions. It is
@@ -252,6 +285,20 @@ driver gets one normal run (generate, compile into QEMU, boot, verify: the stage
 fuzzing). A driver counts as **working** when its run reaches the target stage: S6_DATA by
 default, or S5_IFACE for drivers whose interface has no data check (as in single runs).
 
+**Live view (local LLM).** With the Ollama backend, the Benchmark tab shows a live panel
+under the summary while the benchmark runs:
+- the driver (i/N) and iteration, and the phase: reading the prompt, thinking, answering;
+- elapsed time, time to the first token, prompt size against the context;
+- tokens generated (thinking / answer), tok/s now (last 5 s) and average;
+- a bar for the output limit (`num_predict`), red near the limit;
+- a repetition-loop warning while it happens;
+- the model's share on the GPU (`ollama ps`), and, for a local Ollama, GPU load, VRAM and
+  power (`nvidia-smi`, every 3 s);
+- running totals for the benchmark: tokens in/out, LLM time, average tok/s.
+
+Each driver's row shows what it is doing (LLM 2/8, compiling, booting, verifying).
+Claude benchmarks don't show the panel.
+
 ```bash
 # kernel-tree drivers: by name, from a file, or every driver matching a search / bus
 vdevgen bench run -m lm75 -m btusb -m 8139too -b claude --model opus -n 6
@@ -274,7 +321,7 @@ Every driver ends as one of:
 |---|---|
 | working | reached the target stage |
 | failed | the LLM used its iterations without reaching it |
-| not eligible | stopped before any LLM call: no supported bus, a device the bus cannot attach (e.g. SPI), a module that does not build on the architecture, a subfolder that is not a driver project |
+| not eligible | stopped before any LLM call: no supported bus, a device the bus cannot attach (e.g. an MFD child), a module that does not build on the architecture, a subfolder that is not a driver project |
 | error | infrastructure failure (a build tree, docker, the LLM backend) |
 | cancelled | the benchmark was stopped during this driver |
 
@@ -658,7 +705,7 @@ prompts/           Jinja2 prompt templates
 src/vdevgen/
   config.py        paths + settings          dockerenv.py   docker-py wrapper
   analysis/        driver source, tree-sitter parsing, facts, kernel driver index
-  buses/           bus plugins (pci, usb, i2c, sdio implemented; spi/platform detect+analyse)
+  buses/           bus plugins: pci, usb, i2c, sdio, spi and platform (bridge.py, devtree.py)
   llm/             backend interface, claude_cli, ollama, replay (re-verify a saved answer / .c)
   bench/           benchmark: suite (many drivers, one LLM config), report (Markdown/CSV), summary
   build/           QEMU tree, kernel trees (shared, or a custom driver's own: ktree.py) / modules / initrd, setup
@@ -746,6 +793,57 @@ storms).
 Limits: one card per controller; no SPI-mode SDIO; no SD memory part (combo cards);
 x86_64 only so far.
 
+## SPI and platform devices (the vdevgen bridge)
+
+x86_64 PCs have no SPI controller or device-tree platform bus that QEMU could put a
+device on, so vdevgen adds both, on x86_64 with KVM (no arm64 machine needed):
+
+- **QEMU side:** `vdevgen-bridge` (`qemu-support/hw/vdevgen/vdevgen-bridge.c`, PCI
+  1234:11db) hosts the generated device:
+  - SPI: `-device vdevgen-bridge,spi=vdevgen-<module>`. The device is a QEMU
+    `SSIPeripheral` on the bridge's SSI bus; chip select follows its `cs_polarity`.
+  - Platform: `-device vdevgen-bridge,mmio=vdevgen-<module>`. The device is a
+    `SysBusDevice`; its MMIO region *i* is mapped at guest physical `0xF000000000 + i *
+    0x100000`.
+  - Interrupt lines (SPI: GPIO out 0; platform: `sysbus_init_irq` order) become the
+    bridge's PCI interrupt with a status/mask register. Named GPIO lines
+    `vdevgen-gpio-out` / `vdevgen-gpio-in` are wired to a guest GPIO chip.
+  - The device-tree overlay comes in through BAR2 (`dtb=` property).
+- **The device-tree node:** the LLM writes the device's node as a comment in the C file:
+  `/* vdevgen-dt: compatible = "ti,lm70"; ... */`. Optional extras are
+  `/* vdevgen-dt-nodes: ... */` (more nodes) and `/* vdevgen-clock-rates: ... */`. The
+  host wraps it into an overlay with providers the node can reference: `&vdevgen_intc`
+  (interrupts), `&vdevgen_clk`, `&vdevgen_rst`, `&vdevgen_gpio`. It runs `cpp` with the
+  kernel's dt-bindings and then `dtc` (`buses/devtree.py`). A node error fails S1 with
+  dtc's message.
+- **Guest side:** the helper module `vdevgen_bridge.ko` (`rootfs/agent/kmod/`), built for
+  each kernel and loaded by the agent before the driver, does the following:
+  - applies the overlay (x86 has a device-tree root from Linux 6.6 on);
+  - registers the interrupt domain, clocks, resets, GPIO chip and an SPI controller;
+  - creates the SPI device or platform devices from the node;
+  - on older kernels (e.g. the PS4 5.4 tree), creates the device by name instead
+    (`spi_modalias=`, `plat_name=`), without a node.
+
+  The kernels have `OF`, `OF_OVERLAY`, `SPI`, `COMMON_CLK`, `RESET_CONTROLLER`,
+  `GPIOLIB` and `REGULATOR` on (`config/kernel/common.config`). Missing supplies get
+  dummy regulators.
+- **Checks:**
+  - S3: the device the bridge created matches the driver (compatible or name; `SPIDEV`
+    / `PLATDEV` lines).
+  - S4: a probe that is not bound reports the kernel's deferred probes (a clock, reset,
+    PHY, DMA channel the node did not provide).
+  - Provider drivers (clk, pinctrl, regulator, PHY, PWM, ...) have no data check; their
+    target is S5.
+- **Not eligible:**
+  - an MFD child: its parent creates it and shares its registers;
+  - a driver that does not build for x86_64 even with `COMPILE_TEST`. The Kconfig
+    resolver now takes `COMPILE_TEST` for `ARCH_FOO || COMPILE_TEST` dependencies.
+
+Device IDs (all buses): after the driver builds, the IDs come from the compiled module's
+`alias=` entries (`analysis/modalias.py`) when they give more than the source's match
+table. That covers tables built with the driver's own macros (e.g. `DVB_USB_DEV(...)`,
+which gave no IDs before).
+
 ## Extending
 
 - **A new bus:** add a `BusPlugin` in `src/vdevgen/buses/` that implements:
@@ -787,6 +885,29 @@ x86_64 only so far.
     ("new high speed SDIO card"), function matched by class (S3), probe, `hci0` up, 117
     HCI events through card interrupts and CMD53 reads (S6), then fuzzing with snapshots.
     No LLM-generated SDIO device yet
+  - SPI without any LLM: `lm70` on a hand-written LM70 (`tests/fixtures/selftest_spi_lm70.c`):
+    overlay applied, `spi0.0` from the node (`ti,lm70`), probe, `hwmon0`, `temp1_input`
+    through the fuzz points (S6), then fuzzing with snapshots: 8.4 execs/s, 100%
+    stable, 18 edges in one 2-min campaign (the bridge's PCI state and registers are part of the
+    snapshot). Also on the PS4 5.4 kernel (device created by name)
+  - platform without any LLM: `rtc-goldfish` on a hand-written Goldfish RTC
+    (`tests/fixtures/selftest_platform_goldfish_rtc.c`): MMIO window through the bridge,
+    `rtc1`, the clock read through the driver, an alarm armed from user space fires the
+    interrupt and runs `goldfish_rtc_interrupt` (S6); fuzzing 8.7 execs/s, 100% stable
+    (one 2-min campaign).
+    Also on the PS4 5.4 kernel. `rtc-mt7622` (MediaTek-only, built through
+    `COMPILE_TEST`) on a hand-written MT7622 RTC
+    (`tests/fixtures/selftest_platform_mt7622_rtc.c`): its required clock comes from the
+    vdevgen clock provider, the alarm runs `mtk_rtc_alarmirq` (S6). Not exercised by any
+    test yet: the reset and GPIO providers
+  - placeholder firmware: the MT7668 Bluetooth SDIO driver (PS4 kernel) reaches S6 with
+    no real firmware; a name first missing in the guest is added between iterations
+  - guest agent: `timeout` is a shell function (busybox has no such applet, so before
+    every `timeout`-bounded exercise — input/block/char reads, Bluetooth scans, RTC —
+    failed at once). Verify mode runs them now; fuzz mode skips them, as before, so a
+    campaign runs what it always ran. RTCs: `vdevgen-rtcalarm`
+    arms an alarm and waits for it (the driver's interrupt path); the RTC reading counts
+    as data (S6)
 - **LLM results so far (r6040, one run each, not a benchmark yet)**
   - `claude:opus`: S6 on iteration 1 (101 RX frames, 75% function coverage, $0.48, 3.5 min)
   - `ollama:qwen3.8:27b-gpu`: best S5 (compiles, binds, `eth0` appears, no RX data) in 4
@@ -794,11 +915,14 @@ x86_64 only so far.
     slightly from the Opus run: the `hw/pci/pci_device.h` note and the loop/cut-off hints were
     added after it.
 - **Next**
-  - platform/SPI on arm64 `virt` with generated
-    device-tree nodes
+  - LLM-generated SPI / platform devices (benchmark)
   - the arm64 kernel and rootfs
   - a Debian image for syzkaller
 - **Known issues**
+  - fuzzing speed is bimodal from one campaign to the next with the same run and code:
+    btusb 2-minute campaigns gave 40-49 execs/s (~477 edges) or 4.5-5.3 execs/s
+    (155-475 edges). Which one a campaign gets is decided when it starts; not
+    investigated yet. Start a new campaign (new name) when one is slow
   - GDB loads the shared tree's `vmlinux`; for a run made before a kernel rebuild it may not
     match that run's `bzImage`
   - the coverage re-probe adds about 15 s to each verify boot

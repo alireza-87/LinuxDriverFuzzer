@@ -95,7 +95,7 @@ class UsbBus(BusPlugin):
     def qemu_parent_type(self) -> str:
         return "TYPE_USB_DEVICE"
 
-    def device_args(self, type_name: str, props_help: str, facts=None) -> list[str]:
+    def device_args(self, type_name: str, props_help: str, facts=None, out_dir=None) -> list[str]:
         # -nodefaults: the machine has no USB controller of its own
         ctrl = ["-device", f"qemu-xhci,id={CONTROLLER_ID}"]
         dev = f"{type_name},bus={CONTROLLER_ID}.0"

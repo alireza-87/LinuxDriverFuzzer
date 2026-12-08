@@ -8,6 +8,11 @@
   (full, high and super speed ports). Describe the device for the speed the real one uses
   (`.full`, `.high` and/or `.super` in `USBDesc`; `.high` with `bcdUSB = 0x0200` for a USB 2.0
   device).
+- **Set `uc->handle_attach = usb_desc_attach;`** in class_init. `usb_desc_init()` starts the
+  device at full speed with the `.full` descriptors; only `usb_desc_attach` switches to the
+  speed of the port it is plugged into. Without it, a device without `.full` has no active
+  descriptor and QEMU crashes (SIGSEGV in `usb_desc_get_descriptor`) at the guest's first
+  GET_DESCRIPTOR. Giving `.full` too (it may point to the same `USBDescDevice`) is also safe.
 - Identification: `USBDesc.id` (`idVendor`, `idProduct`, `bcdDevice`) and the device/interface
   class, subclass and protocol must match an entry of the driver's match table (the table its
   `usb_driver` uses){% if facts.ids %}:

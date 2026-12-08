@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import asyncio
 
+import shutil
+import subprocess
 import threading
 from pathlib import Path
 
@@ -67,7 +69,9 @@ class VdevgenApp(App):
     #bench_folder_box { display: none; height: auto; }
     #bench_kernel_box { height: auto; }
     .brow { height: auto; }
-    #bench_search, #bench_dir, #bench_ksrc { width: 1fr; }
+    #bench_search, #bench_dir, #bench_ksrc, #out_dir { width: 1fr; }
+    #bench_n { width: 12; }
+    #out_info { color: $text-muted; height: auto; }
     #bench_bus { width: 18; }
     #bench_list, #bench_dirlist { height: 12; }
     #bench_count { color: $text-muted; height: auto; }
@@ -75,6 +79,7 @@ class VdevgenApp(App):
     #bench_pick { width: 1fr; }
     #bench_table { height: 1fr; min-height: 8; }
     #bench_summary { height: auto; padding: 0 1; }
+    #bench_live { height: auto; padding: 0 1; border-top: solid $panel; display: none; }
     #bench_report_box { height: 2fr; border-top: solid $panel; }
     #intree { height: auto; }
     #drv_info { color: $text-muted; height: auto; }
@@ -108,11 +113,22 @@ class VdevgenApp(App):
         self.campaign = None          # running fuzz campaign (vdevgen.fuzz.campaign.Campaign)
         self.campaign_limit = 0       # its time limit in seconds (0 = until stopped)
         self.fuzz_preparing = False
+        # benchmark live view (local LLM): last metrics snapshot, current driver,
+        # token/time totals, GPU reading
+        self.live: dict = {}
+        self.live_driver: dict = {}
+        self.live_iter = (0, 0)
+        self.live_base = {"in": 0, "out": 0, "llm_s": 0.0}     # finished drivers
+        self.live_cur = {"in": 0, "out": 0, "llm_s": 0.0}      # the current driver's finished answers
+        self.live_gpu = ""
+        self.live_local = False
+        self.gpu_timer = None
         self.bench_index = []             # kernel drivers offered for a benchmark (shared or custom tree)
         self.bench_index_root: str | None = None
         self.bench_selected: dict = {}    # key -> KernelDriver: survives search/bus changes
         self._bench_shown: dict = {}
         self.bench_name: str | None = None
+        self.out_applied = ""             # the output folder in use ("" = the default runs/)
 
     # ------------------------------------------------------------- layout
     def compose(self) -> ComposeResult:
@@ -122,6 +138,7 @@ class VdevgenApp(App):
             with Vertical(id="left"):
                 with VerticalScroll(id="config"):
                     yield from self._compose_driver(s)
+                    yield from self._compose_output()
                     yield from self._compose_llm(s)
                 with Vertical(id="runbox"):
                     with Horizontal(id="buttons"):
@@ -148,6 +165,7 @@ class VdevgenApp(App):
                         yield Select([], prompt="benchmarks…", id="bench_pick")
                         yield Button("Resume", id="bench_resume", disabled=True)
                     yield Static("start a benchmark (Driver → Benchmark), or pick one above", id="bench_summary")
+                    yield Static("", id="bench_live")
                     yield DataTable(id="bench_table", cursor_type="row")
                     with VerticalScroll(id="bench_report_box"):
                         yield Markdown("", id="bench_report")
@@ -202,6 +220,11 @@ class VdevgenApp(App):
                 with Horizontal(classes="brow"):
                     yield Button("Select shown", id="bench_all")
                     yield Button("Clear all", id="bench_none")
+                with Horizontal(classes="brow"):
+                    yield Input(placeholder="N", id="bench_n", type="integer")
+                    yield Button("Random", id="bench_random",
+                                 tooltip="select N random drivers among those the search/bus filter "
+                                         "shows (replaces earlier picks within that filter only)")
                     yield Button("Load tree", id="bench_load",
                                  tooltip="list the drivers of the kernel source tree above")
             with Vertical(id="bench_folder_box"):
@@ -211,6 +234,13 @@ class VdevgenApp(App):
                 yield SelectionList(id="bench_dirlist")
             yield Input(placeholder="benchmark name (optional)", id="bench_name")
             yield Static("", id="bench_count")
+
+    def _compose_output(self) -> ComposeResult:
+        yield Static("Output", classes="section")
+        with Horizontal(classes="brow"):
+            yield Input(placeholder=f"output folder (optional; default: {paths().default_runs})", id="out_dir")
+            yield Button("Browse…", id="browse_out")
+        yield Static("", id="out_info")
 
     def _compose_llm(self, s) -> ComposeResult:
         yield Static("LLM", classes="section")
@@ -253,6 +283,11 @@ class VdevgenApp(App):
             with Horizontal(classes="opt"):
                 yield Label("Ollama think")
                 yield Switch(value=s.ollama.think, id="think")
+            with Horizontal(classes="opt"):
+                yield Label("Placeholder firmware")
+                yield Switch(value=True, id="fw_placeholder",
+                             tooltip="firmware files the driver requests but found nowhere are installed as "
+                                     "zero-filled placeholders (the generated device takes any upload)")
 
     def on_mount(self) -> None:
         t = self.query_one("#stages", DataTable)
@@ -381,11 +416,16 @@ class VdevgenApp(App):
                 ks = str(Path(ks).expanduser().resolve())
                 ktree.source_version(Path(ks))      # ValueError: not a kernel tree
             return DriverSpec(kind="custom", path=str(Path(path).expanduser().resolve()), module=mod,
-                              kernel_src=ks, firmware=self.firmware_dirs("custom_fw"))
+                              kernel_src=ks, firmware=self.firmware_dirs("custom_fw"),
+                              firmware_placeholders=self.fw_placeholders())
         d = self.selected_driver
         if d is None:
             raise ValueError("pick a kernel driver from the list")
-        return DriverSpec(kind="intree", module=d.module, rel_dir=d.rel_dir, kconfig=d.kconfig, files=d.files)
+        return DriverSpec(kind="intree", module=d.module, rel_dir=d.rel_dir, kconfig=d.kconfig, files=d.files,
+                          firmware_placeholders=self.fw_placeholders())
+
+    def fw_placeholders(self) -> bool:
+        return bool(self.query_one("#fw_placeholder", Switch).value)
 
     # --------------------------------------------------------------- LLM
     @on(Select.Changed, "#backend")
@@ -467,7 +507,7 @@ class VdevgenApp(App):
 
     @on(Button.Pressed, "#start")
     def action_start(self) -> None:
-        if self.running:
+        if self.running or not self.apply_output():
             return
         from ..pipeline.models import DriverSpec, RunConfig
         s = settings()
@@ -536,6 +576,9 @@ class VdevgenApp(App):
                 if "running" in str(t.get_cell(r, "status")):
                     self.set_stage(r, rec.status if rec.status == "cancelled" else "fail", "")
         msg = f"{rec.status}: best {Stage(rec.best_stage).name} (iteration {rec.best_iteration})"
+        if rec.placeholder_firmware:
+            msg += f"; placeholder firmware: {', '.join(rec.placeholder_firmware[:4])}" \
+                   + (" …" if len(rec.placeholder_firmware) > 4 else "")
         self.query_one("#run_info", Static).update(f"{msg}\n{run_dir}")
         self.notify(msg, severity="information" if rec.status == "success" else "warning")
         self.update_session_buttons()
@@ -573,21 +616,22 @@ class VdevgenApp(App):
         self.query_one("#bench_folder_box").display = folder
         self.update_bench_count()
 
-    def refresh_bench_list(self) -> None:
+    def bench_matches(self) -> list:
+        """every driver the search/bus filter shows (one per key, list order)"""
         from ..analysis import kernel_index
         q = self.query_one("#bench_search", Input).value
         bus = self.query_one("#bench_bus", Select).value or None
-        res = kernel_index.search(self.bench_index, q, bus, limit=500)
+        shown: dict = {}
+        for d in kernel_index.search(self.bench_index, q, bus, limit=len(self.bench_index)):
+            shown.setdefault(d.key, d)
+        return list(shown.values())
+
+    def refresh_bench_list(self) -> None:
         sl = self.query_one("#bench_list", SelectionList)
         sl.clear_options()
-        shown: dict = {}
-        opts = []
-        for d in res:
-            if d.key in shown:
-                continue
-            shown[d.key] = d
-            opts.append(Selection(Text(f"{d.module:<20} {d.bus:<8} {d.rel_dir}", no_wrap=True, overflow="ellipsis"),
-                                  d.key, d.key in self.bench_selected))
+        shown = {d.key: d for d in self.bench_matches()}
+        opts = [Selection(Text(f"{d.module:<20} {d.bus:<8} {d.rel_dir}", no_wrap=True, overflow="ellipsis"),
+                          d.key, d.key in self.bench_selected) for d in shown.values()]
         self._bench_shown = shown
         sl.add_options(opts)
         self.update_bench_count()
@@ -621,6 +665,85 @@ class VdevgenApp(App):
         self.bench_selected.clear()
         self.query_one("#bench_list", SelectionList).deselect_all()
         self.update_bench_count()
+
+    @on(Button.Pressed, "#bench_random")
+    @on(Input.Submitted, "#bench_n")
+    def _bench_random(self) -> None:
+        """N random drivers among the shown ones; picks outside the current
+        filter stay (e.g. 70 per bus: pick the bus, Random, next bus, ...)"""
+        import random
+        from collections import Counter
+        try:
+            n = int(self.query_one("#bench_n", Input).value or 0)
+        except ValueError:
+            n = 0
+        if n <= 0:
+            self.notify("type how many drivers to pick in the N box", severity="warning")
+            return
+        shown = self.bench_matches()
+        if not shown:
+            self.notify("no drivers shown: change the search or the bus", severity="warning")
+            return
+        for d in shown:
+            self.bench_selected.pop(d.key, None)
+        pick = random.sample(shown, min(n, len(shown)))
+        for d in pick:
+            self.bench_selected[d.key] = d
+        self.refresh_bench_list()
+        buses = ", ".join(f"{b} {c}" for b, c in Counter(d.bus for d in pick).most_common())
+        msg = f"random: {len(pick)} of {len(shown)} shown drivers ({buses})"
+        if n > len(shown):
+            msg += f"; only {len(shown)} shown, so all of them"
+        self.notify(msg)
+        self.log_line(msg)
+
+    # ------------------------------------------------------- output folder
+    @on(Button.Pressed, "#browse_out")
+    def _browse_out(self) -> None:
+        inp = self.query_one("#out_dir", Input)
+
+        def done(p: Path | None) -> None:
+            if p:
+                inp.value = str(p if p.is_dir() else p.parent)
+                self.apply_output()
+        self.push_screen(PathPicker(_picker_start(inp.value),
+                                    title="Select the output folder: each run gets its own folder in it, "
+                                          "benchmarks go to <folder>/benchmarks"), done)
+
+    @on(Input.Submitted, "#out_dir")
+    def _out_submitted(self) -> None:
+        self.apply_output()
+
+    def apply_output(self) -> bool:
+        """use the Output field's folder for new runs and benchmarks (empty: the
+        default runs/); False if it cannot be used now"""
+        want = self.query_one("#out_dir", Input).value.strip()
+        if want == self.out_applied:
+            return True
+        if self.running or self.session is not None or self.campaign is not None or self.fuzz_preparing:
+            self.notify("the output folder can change only while no run, benchmark, VM or fuzz campaign "
+                        "is active", severity="warning")
+            return False
+        try:
+            out = paths().set_output(want or None)
+        except (ValueError, OSError) as e:
+            self.notify(f"output folder: {e}", severity="error")
+            return False
+        self.out_applied = want
+        # the selected run and benchmark belong to the previous folder
+        self.current_run = None
+        self.query_one("#run_info", Static).update("no run selected")
+        self.update_session_buttons()
+        self.bench_name = None
+        self.query_one("#bench_table", DataTable).clear()
+        self.query_one("#bench_report", Markdown).update("")
+        self.query_one("#bench_summary", Static).update("start a benchmark (Driver → Benchmark), or pick one above")
+        self.query_one("#bench_resume", Button).disabled = True
+        self.refresh_bench_pick()
+        self.query_one("#out_info", Static).update(
+            f"runs → {out}\nbenchmarks → {paths().benchmarks}" if want else "")
+        self.log_line(f"output folder: {out} (benchmarks: {paths().benchmarks})")
+        return True
 
     @on(Button.Pressed, "#browse_bench_ksrc")
     def _browse_bench_ksrc(self) -> None:
@@ -707,7 +830,8 @@ class VdevgenApp(App):
             folder = self.query_one("#bench_dir", Input).value.strip()
             sel = self.query_one("#bench_dirlist", SelectionList).selected
             drivers = [suite.BenchDriver(key=p, label=Path(p).name if Path(p).is_dir() else Path(p).stem,
-                                         spec=DriverSpec(kind="custom", path=p, kernel_src=ks, firmware=fw))
+                                         spec=DriverSpec(kind="custom", path=p, kernel_src=ks, firmware=fw,
+                                                         firmware_placeholders=self.fw_placeholders()))
                        for p in sel]
             return "folder", drivers, str(Path(folder).expanduser().resolve()) if folder else None, ks
         if ks and self.bench_index_root != ks:
@@ -715,6 +839,7 @@ class VdevgenApp(App):
         drivers = suite.drivers_from_index(list(self.bench_selected.values()), ks)
         for d in drivers:
             d.spec.firmware = list(fw)
+            d.spec.firmware_placeholders = self.fw_placeholders()
         return "kernel", drivers, None, ks
 
     def update_bench_count(self) -> None:
@@ -727,8 +852,9 @@ class VdevgenApp(App):
             target = self.query_one("#target", Select).value
         except Exception:
             return
+        shown = "" if self.query_one("#bench_src", Select).value == "folder" else f"{len(self._bench_shown)} shown · "
         self.query_one("#bench_count", Static).update(
-            f"{n} drivers selected × up to {iters} LLM iterations each (target {target}; LLM below)")
+            f"{shown}{n} drivers selected × up to {iters} LLM iterations each (target {target}; LLM below)")
 
     @on(Input.Changed, "#iterations")
     @on(Select.Changed, "#target")
@@ -772,6 +898,7 @@ class VdevgenApp(App):
         self.query_one("#bench_report", Markdown).update("")
         self.log_line(f"── benchmark {name}: {len(spec.drivers)} drivers with {spec.backend}:{spec.model} ──")
         self.refresh_bench_pick(select=name)
+        self._live_start(spec, results)
         self.bench_worker(name, self.cancel_event)
 
     def _bench_fill_table(self, spec, results) -> None:
@@ -823,7 +950,18 @@ class VdevgenApp(App):
 
     def bench_event(self, kind: str, data: dict) -> None:
         from ..bench import suite
+        if kind == "llm_live":
+            self._live_update(data)
+            return
+        if kind == "iteration":
+            self.live_iter = (data.get("n", 0), data.get("max", 0))
+        if kind == "stage" and data.get("status") == "running" and self.live_driver:
+            self._live_phase(data)
         if kind == "driver_started":
+            self.live_driver = {"key": data["key"], "label": data["label"], "i": data["i"], "n": data["n"]}
+            self.live_cur = {"in": 0, "out": 0, "llm_s": 0.0}
+            self.live, self.live_iter = {}, (0, 0)
+            self._live_render()
             self.reset_stages()
             self.log_line(f"── [{data['i']}/{data['n']}] {data['label']} ──")
             t = self.query_one("#bench_table", DataTable)
@@ -842,14 +980,143 @@ class VdevgenApp(App):
                 except Exception:
                     pass
             self.log_line(f"{r.label}: {r.outcome}" + (f" — {r.reason}" if r.reason else ""))
-            self._bench_summary(suite.load_spec(self.bench_name), suite.load_results(self.bench_name))
+            results = suite.load_results(self.bench_name)
+            self._bench_summary(suite.load_spec(self.bench_name), results)
+            self._live_totals_from(results)
+            self.live_cur = {"in": 0, "out": 0, "llm_s": 0.0}
+            self.live, self.live_driver = {}, {}
+            self._live_render()
         elif kind == "bench_done":
             pass
         else:
             self.pipeline_event(kind, data)
 
+    # ------------------------------------------------ benchmark live view
+    def _live_start(self, spec, results) -> None:
+        from urllib.parse import urlparse
+        panel = self.query_one("#bench_live", Static)
+        self.live, self.live_driver, self.live_iter, self.live_gpu = {}, {}, (0, 0), ""
+        self.live_cur = {"in": 0, "out": 0, "llm_s": 0.0}
+        self._live_totals_from(results)
+        if spec.backend != "ollama":
+            panel.display = False
+            return
+        host = urlparse(settings().ollama.host).hostname or ""
+        self.live_local = host in ("localhost", "127.0.0.1", "::1", "0.0.0.0")
+        panel.display = True
+        if self.live_local and shutil.which("nvidia-smi"):
+            self.gpu_timer = self.set_interval(3, self._poll_gpu)
+        self._live_render()
+
+    def _live_totals_from(self, results) -> None:
+        rs = list(results.values())
+        self.live_base = {"in": sum(r.tokens_in for r in rs), "out": sum(r.tokens_out for r in rs),
+                          "llm_s": sum(r.llm_seconds for r in rs)}
+
+    def _live_update(self, d: dict) -> None:
+        self.live = d
+        if d.get("phase") == "done":
+            self.live_cur["in"] += int(d.get("prompt_tokens") or 0)
+            self.live_cur["out"] += int(d.get("tokens") or 0)
+            self.live_cur["llm_s"] += float(d.get("elapsed") or 0)
+        self._live_render()
+
+    def _live_phase(self, data: dict) -> None:
+        """the current driver's row: what it is doing now"""
+        n, mx = self.live_iter
+        it = f" {n}/{mx}" if n else ""
+        label = {"analyze": "analysing", "driver": "building driver", "llm": f"LLM{it}",
+                 "S1_COMPILE": f"compiling{it}", "VM": f"booting{it}"}.get(data["stage"])
+        if label is None and data["stage"].startswith("S"):
+            label = f"verifying{it}"
+        if label:
+            try:
+                self.query_one("#bench_table", DataTable).update_cell(
+                    self.live_driver["key"], "outcome", f"[yellow]{label}…[/]")
+            except Exception:
+                pass
+
+    @work(thread=True, exclusive=True, group="gpu")
+    def _poll_gpu(self) -> None:
+        try:
+            out = subprocess.run(["nvidia-smi", "--query-gpu=utilization.gpu,memory.used,memory.total,power.draw",
+                                  "--format=csv,noheader,nounits"], capture_output=True, text=True, timeout=2)
+            parts = [p.strip() for p in out.stdout.splitlines()[0].split(",")]
+            util, used, total, power = parts[:4]
+            line = f"GPU {util}% · VRAM {float(used) / 1024:.1f}/{float(total) / 1024:.1f} GB"
+            try:
+                line += f" · {float(power):.0f} W"
+            except ValueError:
+                pass
+        except Exception:
+            line = ""
+        self.call_from_thread(self._set_gpu, line)
+
+    def _set_gpu(self, line: str) -> None:
+        self.live_gpu = line
+        self._live_render()
+
+    def _live_render(self, finished: bool = False) -> None:
+        panel = self.query_one("#bench_live", Static)
+        if not panel.display:
+            return
+        d, lines = self.live, []
+        fmt_t = lambda s: f"{int(s) // 60}m{int(s) % 60:02d}s"
+        if self.live_driver and not finished:
+            n, mx = self.live_iter
+            head = (f"[b]LLM[/] {d.get('model', '')}  driver {self.live_driver['i']}/{self.live_driver['n']} "
+                    f"[b]{self.live_driver['label']}[/]" + (f" · iteration {n}/{mx}" if n else ""))
+            phase = d.get("phase")
+            if not d:
+                lines.append(head + " · [dim]not generating (analysing / building / verifying)[/]")
+            else:
+                names = {"prompt": "[yellow]reading the prompt[/]", "thinking": "[cyan]thinking[/]",
+                         "answer": "[green]answering[/]", "done": "[dim]answer done[/]"}
+                lines.append(f"{head} · {names.get(phase, phase)}")
+                ft = d.get("first_token_s")
+                pt = d.get("prompt_tokens") or d.get("prompt_tokens_est")
+                lines.append(f"  elapsed {fmt_t(d.get('elapsed', 0))}  ·  first token "
+                             + (f"after {ft:.1f}s" if ft is not None else "[dim]waiting[/]")
+                             + f" (prompt {'' if d.get('prompt_tokens') else '~'}{pt or 0:,} tokens"
+                             + (f" of {d['num_ctx']:,} context" if d.get("num_ctx") else "") + ")")
+                now, avg = d.get("tok_s_now"), d.get("tok_s_avg")
+                lines.append(f"  generated {d.get('tokens', 0):,} tokens (thinking {d.get('think_tokens', 0):,} · "
+                             f"answer {d.get('answer_tokens', 0):,})  ·  "
+                             + (f"{now:.0f} tok/s now · " if now else "") + (f"{avg:.0f} avg" if avg else ""))
+                npred = d.get("out_limit") or d.get("num_predict") or 0
+                if npred:
+                    frac = min(1.0, d.get("tokens", 0) / npred)
+                    bar = "█" * int(frac * 20) + "░" * (20 - int(frac * 20))
+                    color = "red" if frac > 0.9 else "yellow" if frac > 0.7 else "green"
+                    by = ("context left after the prompt" if d.get("out_limit_by") == "context"
+                          else "num_predict")
+                    lines.append(f"  output limit [{color}]{bar}[/] {frac:.0%} of {npred:,} ({by})"
+                                 + ("  [red]cut off at the limit[/]" if d.get("done_reason") == "length" else ""))
+                rep_ = d.get("repetition")
+                lines.append("  repetition: " + (f"[red]looping on {rep_[:60]!r}[/]" if rep_ else "[green]none[/]"))
+            g = d.get("gpu") or {}
+            gpu = self.live_gpu
+            if g.get("gpu_fraction") is not None:
+                frac = g["gpu_fraction"]
+                gpu = (gpu + " · " if gpu else "") + (f"model {frac:.0%} on GPU" if frac >= 1 else
+                                                      f"[red]model only {frac:.0%} on GPU (CPU offload)[/]")
+            if gpu:
+                lines.append("  " + gpu)
+        elif not finished:
+            lines.append("[b]LLM[/] [dim]waiting for the next driver[/]")
+        tin, tout = self.live_base["in"] + self.live_cur["in"], self.live_base["out"] + self.live_cur["out"]
+        ls = self.live_base["llm_s"] + self.live_cur["llm_s"]
+        lines.append(f"[b]Benchmark {'total' if finished else 'so far'}:[/] {tin:,} tokens in / {tout:,} out · "
+                     f"LLM time {fmt_t(ls)}" + (f" · avg {tout / ls:.0f} tok/s" if ls > 1 else ""))
+        panel.update("\n".join(lines))
+
     def bench_finished(self, name: str) -> None:
         from ..bench import suite
+        if self.gpu_timer is not None:
+            self.gpu_timer.stop()
+            self.gpu_timer = None
+        self.live, self.live_driver, self.live_gpu = {}, {}, ""
+        self._live_render(finished=True)
         self.running = False
         self.pipeline = None
         self.query_one("#start", Button).disabled = False
@@ -919,6 +1186,9 @@ class VdevgenApp(App):
     # ----------------------------------------------------------- sessions
     @on(Button.Pressed, "#runs")
     def action_runs(self) -> None:
+        if not self.apply_output():
+            return
+
         def done(rid: str | None) -> None:
             if rid:
                 self.current_run = paths().runs / rid

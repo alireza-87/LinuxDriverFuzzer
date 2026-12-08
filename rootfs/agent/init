@@ -14,6 +14,9 @@
 #   vdevgen.i2c=<name>@<addr>   I2C: declare this client on the SMBus adapter
 #                               before loading the driver (I2C does not
 #                               enumerate devices)
+#   vdevgen.bridge.<p>=<v>      SPI / platform: parameter <p>=<v> of the
+#                               bridge helper module (vdevgen_bridge), loaded
+#                               when the vdevgen bridge (PCI 1234:11db) exists
 #
 # Report lines on the console start with "VDEVGEN:" and are parsed by the
 # host (src/vdevgen/run/report.py). Keep the format stable.
@@ -39,7 +42,7 @@ hostname vdevgen 2>/dev/null
 # tree: through the same filter
 [ -n "$VDEVGEN_ENOSYS" ] && echo /sbin/vdevgen-modprobe > /proc/sys/kernel/modprobe 2>/dev/null
 
-MODE=verify; MODULE=; SETTLE=2; EXERCISE=3; KSYMS=0; FUZZLOOP=1; I2C=
+MODE=verify; MODULE=; SETTLE=2; EXERCISE=3; KSYMS=0; FUZZLOOP=1; I2C=; BRIDGE_ARGS=
 for arg in $(cat /proc/cmdline); do
     case "$arg" in
         vdevgen.mode=*)     MODE=${arg#*=} ;;
@@ -49,13 +52,35 @@ for arg in $(cat /proc/cmdline); do
         vdevgen.ksyms=*)    KSYMS=${arg#*=} ;;     # fuzz diagnostics: dump module text symbols
         vdevgen.fuzzloop=*) FUZZLOOP=${arg#*=} ;;  # 0: no background exercise while fuzzing
         vdevgen.i2c=*)      I2C=${arg#*=} ;;
+        vdevgen.bridge.*=*) BRIDGE_ARGS="$BRIDGE_ARGS ${arg#vdevgen.bridge.}" ;;
     esac
 done
 MODU=$(echo "$MODULE" | tr - _)
 T=/sys/kernel/tracing
 
 r() { echo "VDEVGEN:$*"; }
+# `timeout` as a shell function (busybox in the base rootfs has no such
+# applet; a function also wins over one that a rootfs might have, so the
+# behaviour is the same everywhere). The watcher's output goes to /dev/null
+# so a pipe reader sees EOF as soon as the command ends, not the sleep.
+timeout() {
+    local _t=$1 _p _w _rc
+    shift
+    [ -n "$FUZZ_ROUND" ] && return 124
+    "$@" &
+    _p=$!
+    ( sleep "$_t"; kill "$_p" 2>/dev/null ) >/dev/null 2>&1 &
+    _w=$!
+    wait "$_p"; _rc=$?
+    kill "$_w" 2>/dev/null
+    return $_rc
+}
 
+# fuzz mode skips the commands bounded by `timeout` (scans, blocking reads),
+# before the snapshot and in the loop, as it always did (busybox had no
+# `timeout`, so they failed at once): what a fuzz campaign runs stays as it
+# was measured. Verify mode runs them.
+[ "$MODE" = fuzz ] && FUZZ_ROUND=1
 r "BOOT kernel=$(uname -r) mode=$MODE module=$MODULE"
 [ -n "$VDEVGEN_ENOSYS" ] && r "ENOSYS syscalls=$(echo $VDEVGEN_ENOSYS | tr ' ' ,) seccomp=$(grep '^Seccomp:' /proc/$$/status | tr -dc 0-9)"
 
@@ -110,6 +135,20 @@ if ls /sys/class/mmc_host/mmc* >/dev/null 2>&1; then
     while [ $i -lt 3 ] && ! ls /sys/bus/mmc/devices/* >/dev/null 2>&1; do
         sleep 1; i=$((i + 1))
     done
+fi
+
+# SPI / platform: the vdevgen bridge (PCI 1234:11db) carries the generated
+# device; its helper module applies the device-tree overlay and creates the
+# SPI or platform device, before the driver is loaded
+BRIDGE_PCI=
+for d in /sys/bus/pci/devices/*; do
+    [ "$(cat "$d/vendor" 2>/dev/null)" = 0x1234 ] && [ "$(cat "$d/device" 2>/dev/null)" = 0x11db ] && BRIDGE_PCI=$d
+done
+if [ -n "$BRIDGE_PCI" ]; then
+    out=$(modprobe vdevgen_bridge $BRIDGE_ARGS 2>&1); rc=$?
+    r "BRIDGE pci=$(basename "$BRIDGE_PCI") modprobe_rc=$rc args=$(echo $BRIDGE_ARGS | tr ' ' ,) msg=$(echo "$out" | tr '\n' ' ')"
+    sleep 1
+    dmesg | grep -E "vdevgen-bridge:|OF: overlay|OF: resolver|OF: fdt|of_overlay|spi_master|spi[0-9]" | tail -n 30 | sed 's/^/VDEVGEN:BRIDGELOG /'
 fi
 
 if [ -n "$MODULE" ]; then
@@ -170,6 +209,11 @@ for drv in $(our_drivers); do
     done
 done
 [ -z "$BOUND" ] && r "NOBIND"
+# probes the driver core put off (missing clock, reset, GPIO, regulator,
+# PHY, DMA channel, ...): the reason is in the line
+if [ -r /sys/kernel/debug/devices_deferred ]; then
+    sed 's/\t/ /; s/^/VDEVGEN:DEFERRED /' /sys/kernel/debug/devices_deferred
+fi
 
 # bus-level view (helps the LLM when nothing bound)
 if [ -d /sys/bus/pci/devices ]; then
@@ -196,6 +240,24 @@ if ls /sys/class/mmc_host/mmc* >/dev/null 2>&1; then
         r "SDIODEV dev=$(basename "$d") vendor=$(cat "$d/vendor") device=$(cat "$d/device") class=$(cat "$d/class")"
     done
     dmesg | grep -E "mmc[0-9]+:" | tail -n 20 | sed 's/^/VDEVGEN:MMC /'
+fi
+
+if [ -n "$BRIDGE_PCI" ]; then
+    # the devices the bridge helper created, as the kernel matches them
+    # (several compatible strings: separated by ';')
+    for d in /sys/bus/spi/devices/*; do
+        [ -e "$d/modalias" ] || continue
+        compat=$(cat "$d/of_node/compatible" 2>/dev/null | tr '\0' ';' | sed 's/;$//')
+        drv=$(basename "$(readlink "$d/driver" 2>/dev/null)" 2>/dev/null)
+        r "SPIDEV dev=$(basename "$d") modalias=$(cat "$d/modalias") compatible=$compat driver=$drv"
+    done
+    bp=$(readlink -f "$BRIDGE_PCI")
+    for d in /sys/bus/platform/devices/*; do
+        case "$(readlink -f "$d")" in "$bp"/*) ;; *) continue ;; esac
+        compat=$(cat "$d/of_node/compatible" 2>/dev/null | tr '\0' ';' | sed 's/;$//')
+        drv=$(basename "$(readlink "$d/driver" 2>/dev/null)" 2>/dev/null)
+        r "PLATDEV dev=$(basename "$d") modalias=$(cat "$d/modalias" 2>/dev/null) compatible=$compat driver=$drv"
+    done
 fi
 
 # ------------------------------------------- interfaces the driver exposes
@@ -247,7 +309,12 @@ exercise() {
             r "READ subsystem=$sub dev=/dev/$devname bytes=$n"
             ;;
         rtc)
-            r "RTC $(timeout "$EXERCISE" hwclock -r -f "/dev/$devname" 2>&1)"
+            # the alarm interrupt: set_alarm(), the device's IRQ, the handler
+            [ -n "$devname" ] && command -v vdevgen-rtcalarm >/dev/null &&
+                r "RTCALARM $(timeout 6 vdevgen-rtcalarm "/dev/$devname" 2>&1 | head -n1)"
+            # since_epoch: the driver's read_time(), i.e. the device's clock
+            r "RTC since_epoch=$(timeout "$EXERCISE" cat "$d/since_epoch" 2>&1 | head -n1)"
+            [ -n "$devname" ] && r "LOG hwclock: $(timeout "$EXERCISE" hwclock -r -f "/dev/$devname" 2>&1 | head -n1)"
             ;;
         watchdog)
             r "SKIP subsystem=watchdog (opening it would arm it)"
@@ -332,6 +399,7 @@ if [ "$MODE" = fuzz ]; then
         while read -r sub name devname d; do
             case "$sub" in
                 hwmon|iio) fast_read "$d" ;;
+                rtc) read -r _v < "$d/since_epoch" 2>/dev/null ;;    # the driver's read_time()
                 *)  [ "$devname" = "-" ] && devname=
                     exercise "$sub" "$name" "$devname" "$d" >/dev/null 2>&1 ;;
             esac

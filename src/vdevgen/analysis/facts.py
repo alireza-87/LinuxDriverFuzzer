@@ -34,6 +34,23 @@ SUBSYSTEM_PATTERNS: dict[str, str] = {
     "i2c-adapter": r"\b(i2c_add_adapter|i2c_add_numbered_adapter)\s*\(",
     "spi-master": r"\b(spi_register_controller|devm_spi_register_controller)\s*\(",
     "bluetooth": r"\b(hci_register_dev|hci_alloc_dev\w*)\s*\(",
+    # providers to other drivers (SoC platform drivers): no user-space data path
+    "clk": r"\b(devm_)?(clk_hw_register\w*|clk_register\w*|of_clk_add_hw_provider|of_clk_add_provider|"
+           r"devm_of_clk_add_hw_provider)\s*\(",
+    "pinctrl": r"\b(devm_)?pinctrl_register\w*\s*\(",
+    "reset": r"\b(devm_)?reset_controller_register\s*\(",
+    "regulator": r"\b(devm_)?regulator_register\s*\(",
+    "phy": r"\b(devm_)?phy_create\s*\(",
+    "pwm": r"\b(devm_)?pwmchip_add\s*\(",
+    "mux": r"\b(devm_)?mux_chip_register\s*\(",
+    "nvmem": r"\b(devm_)?nvmem_register\s*\(",
+    "power-domain": r"\bpm_genpd_init\s*\(",
+    "mailbox": r"\b(devm_)?mbox_controller_register\s*\(",
+    "dma-engine": r"\b(dma_async_device_register|dmaenginem_async_device_register)\s*\(",
+    "remoteproc": r"\b(devm_)?rproc_add\s*\(",
+    "thermal": r"\b(devm_)?thermal_\w*zone\w*register\w*\s*\(",
+    "led": r"\b(devm_)?led_classdev_register\w*\s*\(",
+    "power-supply": r"\b(devm_)?power_supply_register\w*\s*\(",
 }
 
 HW_ACCESS = {

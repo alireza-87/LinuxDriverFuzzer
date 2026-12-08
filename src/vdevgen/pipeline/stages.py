@@ -43,6 +43,10 @@ IFACE_CLASSES = {
     "watchdog": {"watchdog"}, "gpio": {"gpio", "gpiochip"}, "fb": {"graphics"}, "drm": {"drm"},
     "mtd": {"mtd"}, "i2c-adapter": {"i2c-adapter", "i2c-dev"}, "spi-master": {"spi_master"},
     "bluetooth": {"bluetooth"},
+    "regulator": {"regulator"}, "phy": {"phy"}, "pwm": {"pwm"}, "nvmem": {"nvmem"},
+    "thermal": {"thermal"}, "led": {"leds"}, "power-supply": {"power_supply"},
+    "remoteproc": {"remoteproc"}, "dma-engine": {"dma"},
+    # clk, pinctrl, reset, mux, power-domain, mailbox: no class device; bound = interface
 }
 
 
@@ -122,7 +126,8 @@ def _hits_summary(rep: GuestReport, facts: DriverFacts) -> str:
 
 
 def evaluate(rep: GuestReport, serial: str, facts: DriverFacts, bus: BusPlugin,
-             fuzz_points: dict[str, dict], generated: bool, require_hooks: bool) -> Evaluation:
+             fuzz_points: dict[str, dict], generated: bool, require_hooks: bool,
+             qemu_crash: str = "", qemu_backtrace: str = "") -> Evaluation:
     ev = Evaluation(reached=Stage.S1_COMPILE, fuzz_points=fuzz_points, kernel_issues=rep.kernel_issues)
     ev.functions_total = len(rep.module_functions)
     ev.functions_hit = sum(1 for f in rep.module_functions if rep.hits.get(f))
@@ -130,6 +135,19 @@ def evaluate(rep: GuestReport, serial: str, facts: DriverFacts, bus: BusPlugin,
     ev.data_path_hits = {f: rep.hits.get(f, 0) for f in facts.data_path_functions() if f in rep.module_functions}
 
     # S2 -----------------------------------------------------------------
+    if not rep.booted and qemu_crash:
+        # QEMU itself died (in the device's code, typically realize/reset):
+        # the console is empty, so the signal and the backtrace are the feedback
+        ev.failed = Stage.S2_BOOT
+        ev.details = (f"QEMU crashed with {qemu_crash} (the guest never reported booting): a bug in the "
+                      "device model, in realize/reset or in a handler the guest's driver triggered."
+                      + (f"\nBacktrace (QEMU built with debug info):\n```\n{qemu_backtrace}\n```"
+                         if qemu_backtrace else "\nThe crash did not reproduce under gdb, so there is no backtrace.")
+                      + (f"\nLast console output:\n```\n{serial[-1500:]}\n```" if serial.strip() else ""))
+        ev.hints.append("Find the first frame in your device file in the backtrace and fix that line: a NULL "
+                        "or uninitialised pointer, a wrong cast, an out-of-bounds index, or a QEMU API "
+                        "called before its object exists.")
+        return ev
     if not rep.booted:
         qemu_err = "\n".join(l for l in serial.splitlines() if "qemu-system" in l or "Error" in l)[:3000]
         ev.failed = Stage.S2_BOOT
@@ -186,6 +204,12 @@ def evaluate(rep: GuestReport, serial: str, facts: DriverFacts, bus: BusPlugin,
         ev.failed = Stage.S4_PROBE
         ev.details = ("The driver loaded but did not bind: its probe() failed or rejected the device.\n"
                       f"Driver/kernel messages:\n```\n{_driver_dmesg(rep, facts)}\n```\n{_hits_summary(rep, facts)}")
+        if rep.deferred:
+            ev.details += ("\nThe driver core deferred these probes (a resource the driver asks for is "
+                           "missing):\n```\n" + "\n".join(rep.deferred[:10]) + "\n```")
+            ev.hints.append("A deferred probe waits for a resource (clock, reset, GPIO, regulator, PHY, DMA "
+                            "channel, ...). Provide it in the device's device-tree node with the vdevgen "
+                            "providers, or don't reference it if the driver treats it as optional.")
         ev.hints.append("Find where probe() returns an error for this device: a register value, ID/revision "
                         "check, reset/ready bit, EEPROM/PHY read or BAR the driver expects.")
         return ev

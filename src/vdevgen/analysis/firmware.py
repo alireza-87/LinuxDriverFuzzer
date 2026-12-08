@@ -15,6 +15,15 @@ module finds the files a driver needs and stages them for the run's initrd:
 A file found by its base name is also placed at the requested relative path
 (e.g. "mediatek/x.bin"). The staged tree goes to <run>/firmware and from there
 into the initrd (docker/scripts/mkinitrd.sh FIRMWARE=...).
+
+Placeholders: a requested file that is found nowhere is installed as a
+placeholder (PLACEHOLDER_BYTES zero bytes), so request_firmware() succeeds and
+the driver goes on to upload it to the (generated) device, which accepts any
+content. Names the driver builds at run time are added the same way between
+iterations, from the guest's "Direct firmware load for X failed" lines
+(placeholder_cpio: an extra cpio archive appended to the initrd; the kernel
+unpacks concatenated archives). Real files always win. A driver that checks
+the content (a header, a checksum, a size) may still reject a placeholder.
 """
 from __future__ import annotations
 
@@ -66,6 +75,7 @@ class Plan:
     found: list[str] = field(default_factory=list)           # requested names with a file
     missing: list[str] = field(default_factory=list)         # requested names without one
     notes: list[str] = field(default_factory=list)
+    placeholders: list[str] = field(default_factory=list)    # /lib/firmware relative paths, zero-filled
 
     @property
     def total_bytes(self) -> int:
@@ -112,7 +122,8 @@ def _add_folder(plan: Plan, folder: Path, why: str, budget: int) -> int:
     return added
 
 
-def make_plan(src_files, project: Path | None, dirs: list[str] | None = None, auto: bool = True) -> Plan:
+def make_plan(src_files, project: Path | None, dirs: list[str] | None = None, auto: bool = True,
+              placeholders: bool = True) -> Plan:
     """what to install for a driver: `src_files` its sources, `project` a
     custom driver's project (folder or .c), `dirs` explicit firmware folders"""
     text = source_text(src_files)
@@ -150,6 +161,8 @@ def make_plan(src_files, project: Path | None, dirs: list[str] | None = None, au
         hits = [f for b, fs in by_base.items() if fnmatch.fnmatchcase(b, base) for f in fs]
         if not hits:
             plan.missing.append(name)
+            if placeholders and concrete(name):
+                plan.placeholders.append(name)
             continue
         plan.found.append(name)
         for f in hits[:8]:
@@ -167,14 +180,67 @@ def make_plan(src_files, project: Path | None, dirs: list[str] | None = None, au
     return plan
 
 
+PLACEHOLDER_BYTES = 64 << 10
+_GLOB_CHARS = set("*?[%")
+
+
+def concrete(name: str) -> bool:
+    """a real file name (not a printf pattern / glob), safe under /lib/firmware"""
+    return (bool(name) and not (_GLOB_CHARS & set(name)) and not name.startswith("/")
+            and ".." not in Path(name).parts and len(name) < 200)
+
+
 def stage(plan: Plan, dest: Path) -> None:
-    """copy the plan's files into dest (/lib/firmware layout)"""
+    """copy the plan's files into dest (/lib/firmware layout), and write its
+    placeholders for the requested names no file was found for"""
     if dest.exists():
         shutil.rmtree(dest)
+    dest.mkdir(parents=True, exist_ok=True)
     for rel, src in plan.files.items():
         out = dest / rel
         out.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(src, out)
+    for rel in list(plan.placeholders):
+        if rel in plan.files:
+            plan.placeholders.remove(rel)
+        else:
+            write_placeholder(dest, rel)
+
+
+def write_placeholder(dest: Path, rel: str) -> bool:
+    """a zero-filled file at dest/rel, unless a file is already there"""
+    out = dest / rel
+    if out.exists():
+        return False
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_bytes(bytes(PLACEHOLDER_BYTES))
+    return True
+
+
+def _newc(name: str, mode: int, data: bytes = b"", ino: int = 1) -> bytes:
+    nb = name.encode() + b"\0"
+    hdr = ("070701" + "".join(f"{v:08x}" for v in (ino, mode, 0, 0, 1, 0, len(data), 0, 0, 0, 0, len(nb), 0)))
+    out = hdr.encode() + nb
+    out += b"\0" * (-len(out) % 4)
+    out += data + b"\0" * (-len(data) % 4)
+    return out
+
+
+def placeholder_cpio(rels: list[str]) -> bytes:
+    """a newc cpio archive with zero-filled lib/firmware/<rel> files, to append
+    to an initrd (the kernel unpacks concatenated archives; later wins)"""
+    out, dirs, ino = b"", set(), 1000
+    for rel in rels:
+        parts = ("lib/firmware/" + rel).split("/")
+        for i in range(1, len(parts)):
+            d = "/".join(parts[:i])
+            if d not in dirs:
+                dirs.add(d)
+                ino += 1
+                out += _newc(d, 0o40755, ino=ino)
+        ino += 1
+        out += _newc("/".join(parts), 0o100644, bytes(PLACEHOLDER_BYTES), ino=ino)
+    return out + _newc("TRAILER!!!", 0, ino=0)
 
 
 def stuck_signature(reached: int, hit_functions, missing: list[str]):
@@ -193,17 +259,26 @@ def blocked_by_firmware(prev, cur) -> bool:
 _LOAD_FAIL = re.compile(r"Direct firmware load for (\S+) failed with error (-?\d+)")
 
 
-def failed_loads(serial: str, names: list[str]) -> list[str]:
+def failed_loads(serial: str, names: list[str], any_name: bool = False) -> list[str]:
     """firmware the driver requested but the guest did not have (from the
     kernel's "Direct firmware load for X failed" lines; only names the
-    driver's source mentions, never the kernel's own like regulatory.db)"""
+    driver's source mentions, or with any_name every name, never the
+    kernel's own like regulatory.db)"""
     globs = [as_glob(n) for n in names]
     out = []
     for m in _LOAD_FAIL.finditer(serial):
         f = m.group(1)
         if f in IGNORE or f in out:
             continue
-        if any(fnmatch.fnmatchcase(f, g) or fnmatch.fnmatchcase(f.rsplit("/", 1)[-1], g.rsplit("/", 1)[-1])
-               for g in globs):
+        if any_name or any(fnmatch.fnmatchcase(f, g) or
+                           fnmatch.fnmatchcase(f.rsplit("/", 1)[-1], g.rsplit("/", 1)[-1]) for g in globs):
             out.append(f)
     return out
+
+
+_FW_TALK = re.compile(r"firmware|\bfw\b|ucode|microcode|\bpatch\b|\beeprom\b", re.I)
+
+
+def mentions_firmware(lines) -> list[str]:
+    """driver messages about its firmware (to tell a rejected placeholder)"""
+    return [l for l in lines if _FW_TALK.search(l)]

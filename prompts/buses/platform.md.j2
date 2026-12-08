@@ -1,0 +1,72 @@
+# Platform (MMIO / device-tree) specifics
+
+- Headers: `"hw/core/sysbus.h"` (SysBusDevice), `"hw/core/irq.h"` and `"qemu/module.h"`. The
+  instance struct starts with `SysBusDevice parent_obj;`. In the instance init or `realize`:
+  `memory_region_init_io(&s->mmio, OBJECT(s), &x_ops, s, TYPE_..., size);` and
+  `sysbus_init_mmio(SYS_BUS_DEVICE(s), &s->mmio);` for each register region (at most 1 MiB
+  each), `sysbus_init_irq(SYS_BUS_DEVICE(s), &s->irq);` for each interrupt line.
+- The device is attached as `{{ device_cmdline }}`: the vdevgen bridge (a PCI device) creates
+  your device, maps MMIO region i (in `sysbus_init_mmio` order) at offset `i * 0x100000` of a
+  fixed physical window and routes interrupt line i (in `sysbus_init_irq` order) to the guest.
+  In the guest, the bridge's helper applies your device-tree node (below) and creates the
+  platform device from it, so the driver probes it with that node's `compatible` and finds
+  its registers and interrupts with `platform_get_resource`/`devm_platform_ioremap_resource`/
+  `platform_get_irq`. Without a node it is created by name (`{{ kernel_args }}`) with the
+  regions and interrupts as resources, and the driver gets no device-tree properties.
+- Match table of the driver:
+{% for id in facts.ids[:12] %}  - `{{ id.short() }}`
+{% endfor %}{% if facts.ids|length > 12 %}  - ... {{ facts.ids|length - 12 }} more
+{% endif %}
+- What the device sees: the driver's `readl/writel` (and `_relaxed`, `ioread32`, regmap-mmio)
+  accesses to its regions, as `read(opaque, offset, size)` / `write(opaque, offset, value,
+  size)` of the region's `MemoryRegionOps`, offset relative to the region. Set
+  `.endianness = DEVICE_LITTLE_ENDIAN` and `.valid`/`.impl` access sizes the driver uses.
+- Interrupts: `qemu_set_irq(s->irq, 1)` asserts line i; it is level-sensitive: keep it
+  asserted while the device's status register says an interrupt is pending and the driver has
+  enabled it, and lower it when the driver clears/acknowledges it. The node says
+  `interrupts = <i>;` (one cell: the line number; several lines: `interrupts = <0>, <1>;`).
+- GPIO lines the driver uses: `gpios = <&vdevgen_gpio N flags>` in the node. The driver's
+  output levels arrive at your device if it declares named inputs
+  `qdev_init_gpio_in_named(DEVICE(s), handler, "vdevgen-gpio-in", 32)`; levels the driver reads
+  come from named outputs `qdev_init_gpio_out_named(DEVICE(s), s->gpio, "vdevgen-gpio-out", 32)`.
+- Device-tree node: write the properties of the device's node (what the driver reads with
+  `of_*`/`device_property_*` calls, and what probe requests: clocks, resets, ...) in a comment
+  in the C file, exactly in this form:
+  ```c
+  /* vdevgen-dt:
+      compatible = "vendor,chip";            (one the driver matches; required)
+      reg = <0x0 0x1000>;                    (region 0: offset 0x0, its size; region 1: <0x100000 size>)
+      interrupts = <0>;                      (only if the driver uses an interrupt)
+      clocks = <&vdevgen_clk 0>, <&vdevgen_clk 1>;
+      clock-names = "core", "bus";
+      resets = <&vdevgen_rst 0>;
+      enable-gpios = <&vdevgen_gpio 0 GPIO_ACTIVE_HIGH>;
+      vendor,some-property = <1>;            (whatever the driver requires)
+  */
+  ```
+  Several `reg` entries name several regions (with `reg-names` if the driver asks by name).
+  Clocks run at 24 MHz unless you list rates per clock index:
+  `/* vdevgen-clock-rates: 32768 24000000 */`; any index exists and accepts any rate. Resets and
+  GPIOs accept any index. Supplies (`*-supply`) need no property: missing regulators are
+  replaced by dummies. Do not reference anything else (power domains, PHYs, DMA channels,
+  pin control, syscons of other chips): there is no provider for them, and probe would wait
+  for them forever. If the driver needs a syscon or another node of its own, add it under
+  `/* vdevgen-dt-nodes: name@<offset> { compatible = ...; reg = <offset size>; }; */` with its
+  registers in a further MMIO region of your device. Macros from
+  `<dt-bindings/gpio/gpio.h>` and `<dt-bindings/interrupt-controller/irq.h>` are available.
+- Fuzz-source API: as in the fuzz-source section above, every value the driver reads from a
+  register goes through `VDEV_FUZZ_REG`/`VDEV_FUZZ_DATA` with a point name per register.
+- "Data on its own": incoming data (samples, received characters, events, time) changes or
+  arrives over time (a QEMU timer every 10–100 ms of virtual time); with an interrupt, raise it
+  when data is ready, once the driver has enabled it.
+- Keep all state in the device's state struct (no heap pointers): every fuzz testcase restores
+  that struct from a snapshot. Reset to power-on values in a reset handler registered with
+  `device_class_set_legacy_reset(dc, x_reset)`. Do not set `dc->vmsd`.
+- Reference: a working MMIO device from this exact QEMU tree. Use its includes, callbacks and
+  API patterns, not its behaviour:
+
+{% for path, code in references %}`{{ path }}`:
+```c
+{{ code }}
+```
+{% endfor %}

@@ -86,7 +86,7 @@ class SdioBus(BusPlugin):
     def qemu_parent_type(self) -> str:
         return "TYPE_VDEV_SDIO"
 
-    def device_args(self, type_name: str, props_help: str, facts=None) -> list[str]:
+    def device_args(self, type_name: str, props_help: str, facts=None, out_dir=None) -> list[str]:
         return ["-device", f"sdhci-pci,id={HOST_ID}", "-device", f"{type_name},bus={SDIO_BUS}"]
 
     def enumerated(self, report, facts) -> tuple[bool, str]:

@@ -36,16 +36,41 @@ class Paths:
         self.work = Path(os.environ.get("VDEVGEN_WORK", self.root / "work"))
         self.runs = Path(os.environ.get("VDEVGEN_RUNS", self.root / "runs"))
         self.benchmarks = Path(os.environ.get("VDEVGEN_BENCHMARKS", self.root / "benchmarks"))
+        self.default_runs, self.default_benchmarks = self.runs, self.benchmarks
         self.src = self.work / "src"
         self.build = self.work / "build"
         self.cache = self.work / "cache"
+
+    def set_output(self, out: Path | str | None) -> Path:
+        """New runs (and benchmarks, in <out>/benchmarks) go to `out`; None or
+        "": back to the defaults (runs/, benchmarks/ or VDEVGEN_RUNS /
+        VDEVGEN_BENCHMARKS). The folder is created; it is mounted at /runs in
+        every builder container started afterwards. Returns the runs folder."""
+        if out is None or not str(out).strip():
+            self.runs, self.benchmarks = self.default_runs, self.default_benchmarks
+            return self.runs
+        o = Path(os.path.abspath(Path(str(out).strip()).expanduser()))
+        if ":" in str(o):
+            raise ValueError(f"output folder {o}: a ':' in the path cannot be mounted into docker")
+        for base in (self.root, self.work):
+            b = Path(os.path.abspath(base))
+            if o == b or o in b.parents:
+                raise ValueError(f"output folder {o} contains {b}; choose a folder of its own")
+        if o.exists() and not o.is_dir():
+            raise ValueError(f"output folder {o} is a file")
+        o.mkdir(parents=True, exist_ok=True)
+        self.runs, self.benchmarks = o, o / "benchmarks"
+        return o
 
     def to_container(self, host_path: Path | str) -> str:
         """Translate a host path under root/work/runs into the container path."""
         # abspath, not resolve(): symlinks in the build trees point at
         # container paths and must not be followed on the host
         p = Path(os.path.abspath(host_path))
-        for base, mount in ((self.runs, self.C_RUNS), (self.work, self.C_WORK), (self.root, self.C_ROOT)):
+        # the most specific mount first (an output folder may lie in root or work)
+        bases = sorted(((self.runs, self.C_RUNS), (self.work, self.C_WORK), (self.root, self.C_ROOT)),
+                       key=lambda bm: len(os.path.abspath(bm[0])), reverse=True)
+        for base, mount in bases:
             try:
                 rel = p.relative_to(os.path.abspath(base))
             except ValueError:

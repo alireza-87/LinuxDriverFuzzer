@@ -54,9 +54,11 @@ with its own stable, descriptive point name (e.g. `"reg.ISR"`, `"rx.frame"`, `"r
   register reads, status/ready bits, lengths, descriptor flags, IDs.
 - Compute the realistic value first, then pass it as the default; the call returns what the
   driver should see. In normal runs it returns the default unchanged.
-- In particular: the MMIO/PIO read callback returns `VDEV_FUZZ_REG(...)` of the register value;
-  every DMA write of inbound data goes through `vdev_fuzz_buf` on a local buffer before
-  `pci_dma_write()` / `dma_memory_write()`.
+- In particular: an MMIO/PIO read callback returns `VDEV_FUZZ_REG(...)` of the register value;
+  a bus transfer callback (I2C/SPI byte, USB/SDIO data) returns each byte through
+  `VDEV_FUZZ_DATA` / `VDEV_FUZZ_REG` (payload vs. register/status) or fills its buffer with
+  `vdev_fuzz_buf`; every DMA write of inbound data goes through `vdev_fuzz_buf` on a local
+  buffer before `pci_dma_write()` / `dma_memory_write()`.
 
 {% include bus.prompt_template %}
 

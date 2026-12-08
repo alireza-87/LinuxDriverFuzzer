@@ -5,7 +5,7 @@ import re
 
 from .base import BusPlugin
 from .i2c import I2cBus
-from .others import PlatformBus, SpiBus
+from .bridge import PlatformBus, SpiBus
 from .pci import PciBus
 from .sdio import SdioBus
 from .usb import UsbBus

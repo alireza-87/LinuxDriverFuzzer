@@ -87,7 +87,9 @@ class BenchResult(BaseModel):
     tokens_out: int = 0
     cost_usd: float = 0.0
     seconds: float = 0.0
+    llm_seconds: float = 0.0               # time spent waiting for the LLM (all iterations)
     reason: str = ""                       # why it is not working (or not eligible)
+    placeholder_firmware: list[str] = Field(default_factory=list)   # zero-filled firmware it ran with
     finished: datetime | None = None
 
     @property
@@ -203,7 +205,9 @@ def result_from_record(d: BenchDriver, rec: RunRecord, spec: BenchSpec) -> Bench
         target_lowered=target.name != spec.target_stage, best_stage=rec.best_stage, iterations=len(its),
         success_iteration=succ if outcome == "working" else None,
         tokens_in=sum(i.input_tokens or 0 for i in its), tokens_out=sum(i.output_tokens or 0 for i in its),
-        cost_usd=sum(i.cost_usd or 0 for i in its), seconds=rec.seconds, reason=reason, finished=datetime.now())
+        cost_usd=sum(i.cost_usd or 0 for i in its), seconds=rec.seconds, reason=reason,
+        llm_seconds=sum(i.llm_seconds or 0 for i in its),
+        placeholder_firmware=list(rec.placeholder_firmware), finished=datetime.now())
 
 
 def _eval_field(run_dir: Path, n: int, key: str) -> str:

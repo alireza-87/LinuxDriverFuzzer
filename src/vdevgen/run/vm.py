@@ -1,6 +1,7 @@
 """QEMU command lines for verify runs and interactive sessions."""
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -118,6 +119,39 @@ class VMSpec:
 def run_verify(spec: VMSpec, timeout: float | None = None, log=None) -> dockerenv.ExecResult:
     timeout = timeout or settings().run.vm_timeout_s
     return dockerenv.run(spec.argv(), env=spec.env(), kvm=spec.kvm_usable(), timeout=timeout, log=log)
+
+
+def crash_signal(r: dockerenv.ExecResult) -> str:
+    """the signal QEMU died of ("SIGSEGV"), or "" for a normal exit/timeout"""
+    import signal
+    if r.timed_out:
+        return ""
+    code = r.exit_code
+    signo = code - 128 if 128 < code < 160 else -code if -40 < code < 0 and code != -9 else 0
+    if not signo:
+        return ""
+    try:
+        return signal.Signals(signo).name
+    except ValueError:
+        return f"signal {signo}"
+
+
+def crash_backtrace(spec: VMSpec, timeout: float = 90) -> str:
+    """Run the same VM under gdb once and return the backtrace of the crash
+    ("" if it did not crash again). QEMU is built with -g, so the frames name
+    the device's source lines."""
+    argv = spec.argv()
+    gdb = ["gdb", "-q", "-batch", "-nx",
+           "-ex", "set pagination off", "-ex", "set print frame-arguments none",
+           "-ex", "handle SIGUSR1 SIGUSR2 SIGPIPE SIGALRM nostop noprint pass",
+           "-ex", "run", "-ex", "bt 30", "--args", *argv]
+    r = dockerenv.run(gdb, env=spec.env(), kvm=spec.kvm_usable(), timeout=timeout)
+    out = r.output
+    m = re.search(r"(?:Program|Thread \d+ \"[^\"]*\") (?:received|terminated with) signal (\w+).*", out)
+    if not m:
+        return ""
+    frames = [l for l in out[m.start():].splitlines() if re.match(r"#\d+\s", l)]
+    return "\n".join([m.group(0), *frames])[:4000]
 
 
 def device_properties(qemu_bin: Path | None, arch: str, type_name: str) -> str:

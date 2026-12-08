@@ -49,6 +49,11 @@ class GuestReport(BaseModel):
     usbdevs: list[dict] = Field(default_factory=list)
     i2cdevs: list[dict] = Field(default_factory=list)   # I2CDEV: adapter, addr, name, ack
     sdiodevs: list[dict] = Field(default_factory=list)  # SDIODEV: dev, vendor, device, class
+    bridge: dict[str, str] = Field(default_factory=dict)  # BRIDGE: pci, modprobe_rc, args, msg
+    bridgelog: list[str] = Field(default_factory=list)    # kernel log of the bridge helper / overlay
+    spidevs: list[dict] = Field(default_factory=list)     # SPIDEV: dev, modalias, compatible, driver
+    platdevs: list[dict] = Field(default_factory=list)    # PLATDEV: dev, modalias, compatible, driver
+    deferred: list[str] = Field(default_factory=list)     # devices_deferred: device and reason
     mmclog: list[str] = Field(default_factory=list)     # kernel log lines of the SD/SDIO host   # USBDEV: dev, vendor, product, bcd, class, ..., ifaces
     net: list[dict[str, str]] = Field(default_factory=list)
     bt: list[dict[str, str]] = Field(default_factory=list)      # bluetooth HCI devices
@@ -137,6 +142,17 @@ def parse(serial: str) -> GuestReport:
             rep.i2cdevs.append(_kv(rest))
         elif tag == "SDIODEV":
             rep.sdiodevs.append(_kv(rest))
+        elif tag == "BRIDGE":
+            rep.bridge = _kv(rest)
+            rep.bridge["msg"] = rest.partition("msg=")[2].strip()
+        elif tag == "BRIDGELOG":
+            rep.bridgelog.append(rest.strip())
+        elif tag == "SPIDEV":
+            rep.spidevs.append(_kv(rest))
+        elif tag == "PLATDEV":
+            rep.platdevs.append(_kv(rest))
+        elif tag == "DEFERRED":
+            rep.deferred.append(rest.strip())
         elif tag == "MMC":
             rep.mmclog.append(rest.strip())
         elif tag == "NET":
@@ -148,6 +164,9 @@ def parse(serial: str) -> GuestReport:
         elif tag in ("HWMON", "IIO"):
             k, _, v = rest.partition("=")
             rep.sensors[k] = v
+        elif tag == "RTC":      # the clock as the driver read it: rtc.since_epoch=<s>
+            k, _, v = rest.strip().partition("=")
+            rep.sensors[f"rtc.{k}"] = v
         elif tag == "SYM":
             rep.module_functions.append(rest.strip())
         elif tag == "HIT":

@@ -89,12 +89,14 @@ def analyze(module: Optional[str] = typer.Option(None, "--module", "-m", help="i
             firmware: list[Path] = typer.Option([], "--firmware", "-F",
                 help="a folder of firmware files installed into the guest's /lib/firmware (repeatable)"),
             no_fw_search: bool = typer.Option(False, "--no-firmware-search",
-                help="don't look for the firmware files the driver names next to a custom driver project")) -> None:
+                help="don't look for the firmware files the driver names next to a custom driver project"),
+            no_fw_placeholder: bool = typer.Option(False, "--no-placeholder-firmware",
+                help="don't install zero-filled placeholders for firmware files found nowhere")) -> None:
     """Print the deterministic analysis of a driver."""
     from .analysis.facts import analyze as an
     from .config import linux_src
     from .pipeline.runner import resolve_driver
-    spec = _with_firmware(_driver_spec(module, path, kernel_src), firmware, no_fw_search)
+    spec = _with_firmware(_driver_spec(module, path, kernel_src), firmware, no_fw_search, no_fw_placeholder)
     facts = an(resolve_driver(spec), Path(spec.kernel_src) if spec.kernel_src else linux_src())
     for l in facts.summary_lines():
         con.print(l, markup=False)
@@ -115,12 +117,13 @@ def analyze(module: Optional[str] = typer.Option(None, "--module", "-m", help="i
         con.print(f"WARNING: {w}", markup=False, style="yellow")
 
 
-def _with_firmware(spec, firmware: list[Path], no_search: bool):
+def _with_firmware(spec, firmware: list[Path], no_search: bool, no_placeholder: bool = False):
     for f in firmware:
         if not f.expanduser().is_dir():
             raise typer.BadParameter(f"--firmware: no folder {f}")
     spec.firmware = [str(f.expanduser().resolve()) for f in firmware]
     spec.firmware_auto = not no_search
+    spec.firmware_placeholders = not no_placeholder
     return spec
 
 
@@ -169,6 +172,8 @@ def run(module: Optional[str] = typer.Option(None, "--module", "-m", help="in-tr
                 help="a folder of firmware files installed into the guest's /lib/firmware (repeatable)"),
         no_fw_search: bool = typer.Option(False, "--no-firmware-search",
                 help="don't look for the firmware files the driver names next to a custom driver project"),
+        no_fw_placeholder: bool = typer.Option(False, "--no-placeholder-firmware",
+                help="don't install zero-filled placeholders for firmware files found nowhere"),
         backend: str = typer.Option("claude", "--backend", "-b", help="claude | ollama"),
         model: str = typer.Option(..., "--model", help="model name (see `vdevgen models`)"),
         iterations: int = typer.Option(None, "--iterations", "-n"),
@@ -186,7 +191,7 @@ def run(module: Optional[str] = typer.Option(None, "--module", "-m", help="in-tr
             opts[k] = json.loads(v)       # numbers, true/false, lists
         except json.JSONDecodeError:
             opts[k] = v                   # plain strings (effort=high)
-    cfg = RunConfig(driver=_with_firmware(_driver_spec(module, path, kernel_src), firmware, no_fw_search), backend=backend, model=model, options=opts, arch=arch,
+    cfg = RunConfig(driver=_with_firmware(_driver_spec(module, path, kernel_src), firmware, no_fw_search, no_fw_placeholder), backend=backend, model=model, options=opts, arch=arch,
                     max_iterations=iterations or s.run.max_iterations, target_stage=target or s.run.target_stage,
                     require_fuzz_hooks=s.run.require_fuzz_hooks, source_budget_tokens=s.prompt.source_budget_tokens,
                     vm_timeout_s=s.run.vm_timeout_s, label=label)
@@ -209,6 +214,9 @@ def run(module: Optional[str] = typer.Option(None, "--module", "-m", help="in-tr
         elif kind == "run_started":
             con.print(f"[bold]run {data['id']}[/]  ({data['dir']})")
     rec = Pipeline(cfg, on_event=ev).run()
+    if rec.placeholder_firmware:
+        con.print(f"placeholder firmware (zero-filled, no real file found): {', '.join(rec.placeholder_firmware)}",
+                  markup=False)
     con.print(f"[bold]{rec.status}[/]: best stage {rec.best_stage_name} (iteration {rec.best_iteration}), "
               f"{len(rec.iterations)} iterations, {rec.seconds:.0f}s")
     raise typer.Exit(0 if rec.status == "success" else 1)
@@ -451,6 +459,8 @@ def bench_run(
                 help="a folder of firmware files installed into the guest's /lib/firmware (repeatable)"),
         no_fw_search: bool = typer.Option(False, "--no-firmware-search",
                 help="don't look for the firmware files the driver names next to a custom driver project"),
+        no_fw_placeholder: bool = typer.Option(False, "--no-placeholder-firmware",
+                help="don't install zero-filled placeholders for firmware files found nowhere"),
         backend: str = typer.Option("claude", "--backend", "-b", help="claude | ollama | replay"),
         model: str = typer.Option(..., "--model", help="model name (see `vdevgen models`); replay: a file, "
                                                        "{module} is replaced by each driver's module"),
@@ -483,7 +493,7 @@ def bench_run(
         drivers = _bench_kernel_drivers(module, modules_file, search, bus, all_, ks)
         source = "kernel"
     for d in drivers:
-        _with_firmware(d.spec, firmware, no_fw_search)
+        _with_firmware(d.spec, firmware, no_fw_search, no_fw_placeholder)
     if limit:
         drivers = drivers[:limit]
     if not drivers:

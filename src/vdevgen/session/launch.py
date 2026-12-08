@@ -57,7 +57,9 @@ def session_for_run(run_dir: Path, gdb: bool = True) -> Session:
         raise RuntimeError("this run has no bootable device yet (no iteration reached S2)")
     prof = ARCHES[arch]
     kimage = next((run_dir / "kernel").glob("*Image*"), None) or kernel.image(arch, ktree.for_run(run_dir, arch))
-    spec = VMSpec(arch=arch, kernel=kimage, initrd=run_dir / "initrd.img",
+    # + the placeholder firmware the run added between iterations (runner.py)
+    initrd = run_dir / "initrd-fw.img" if (run_dir / "initrd-fw.img").is_file() else run_dir / "initrd.img"
+    spec = VMSpec(arch=arch, kernel=kimage, initrd=initrd,
                   qemu_bin=best / prof.qemu_binary,
                   module=rec.config.driver.module or module_of(run_dir),
                   mode="shell", device_args=best_device(best)[0], device_append=best_device(best)[1],

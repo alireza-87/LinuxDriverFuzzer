@@ -24,6 +24,10 @@ for pf in "$VDEVGEN_ROOT"/qemu-support/patches/*.patch; do
     log "applying $(basename "$pf")"
     patch -d "$src" -p1 -N -s < "$pf" || die "$(basename "$pf") does not apply"
 done
+if ! grep -q "vdevgen/Kconfig" "$src/hw/Kconfig"; then
+    log "hooking hw/vdevgen/Kconfig into hw/Kconfig"
+    echo "source vdevgen/Kconfig" >> "$src/hw/Kconfig"
+fi
 if ! grep -q "subdir('vdevgen')" "$src/hw/meson.build"; then
     log "hooking hw/vdevgen into hw/meson.build"
     echo "subdir('vdevgen')" >> "$src/hw/meson.build"

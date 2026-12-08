@@ -433,3 +433,201 @@ def test_fatal_issues():
               "VM timed out after 120s (hang?)"]
     assert fatal_issues(issues) == issues[3:]
     assert not fatal_issues(issues[:3])
+
+
+def test_output_folder(tmp_path):
+    import pytest
+    from vdevgen.config import Paths
+    p = Paths()
+    out = tmp_path / "out"
+    assert p.set_output(out) == out and out.is_dir()
+    assert p.runs == out and p.benchmarks == out / "benchmarks"
+    assert p.to_container(out / "r1" / "kernel") == "/runs/r1/kernel"
+    assert p.to_container(p.work / "build") == "/work/build"
+    # inside the project root: the more specific /runs mount wins
+    p.set_output(p.root / "my-out")
+    try:
+        assert p.to_container(p.root / "my-out" / "r1") == "/runs/r1"
+        assert p.to_container(p.root / "config") == "/vdevgen/config"
+    finally:
+        (p.root / "my-out").rmdir()
+    for bad in ("/", p.root, p.root.parent, p.work):
+        with pytest.raises(ValueError):
+            p.set_output(bad)
+    p.set_output("")
+    assert (p.runs, p.benchmarks) == (p.default_runs, p.default_benchmarks)
+
+
+# ------------------------------------------------ SPI / platform (vdevgen bridge)
+SPI_SRC = """
+static const struct of_device_id lm70_of_ids[] = {
+    { .compatible = "ti,lm70", .data = (void *)LM70_CHIP_LM70 },
+    { .compatible = "ti,tmp121" },
+    {},
+};
+static const struct spi_device_id lm70_ids[] = {
+    { "lm70", LM70_CHIP_LM70 },
+    { "tmp121", LM70_CHIP_TMP121 },
+    { },
+};
+static struct spi_driver lm70_driver = { .driver = { .name = "lm70" }, .id_table = lm70_ids };
+module_spi_driver(lm70_driver);
+"""
+
+
+def test_spi_ids_attach_and_enumeration():
+    from vdevgen.analysis.facts import DriverFacts
+    spi = registry.get("spi")
+    assert spi.implemented and registry.detect(SPI_SRC)[0] == "spi"
+    ids = spi.extract_ids(SPI_SRC, {})
+    assert {"compatible": "ti,lm70"} in [i.fields for i in ids]
+    assert {"name": "lm70"} in [i.fields for i in ids]
+    f = DriverFacts(module="lm70", source_kind="intree", bus="spi", ids=ids)
+    assert spi.device_args("vdevgen-lm70", "", f) == ["-device", "vdevgen-bridge,spi=vdevgen-lm70"]
+    assert "spi_modalias=lm70" in spi.kernel_args("vdevgen-lm70", f)
+    rep = report.parse("VDEVGEN:BRIDGE pci=0000:00:01.0 modprobe_rc=0 args= msg=\n"
+                       "VDEVGEN:SPIDEV dev=spi0.0 modalias=spi:lm70 compatible=ti,lm70 driver=lm70\n")
+    assert rep.spidevs[0]["compatible"] == "ti,lm70"
+    assert spi.enumerated(rep, f)[0]
+    # created by name only (no device tree): matched by its modalias
+    rep = report.parse("VDEVGEN:BRIDGE pci=0000:00:01.0 modprobe_rc=0 args= msg=\n"
+                       "VDEVGEN:SPIDEV dev=spi0.0 modalias=spi:tmp121 compatible= driver=\n")
+    assert spi.enumerated(rep, f)[0]
+    rep = report.parse("VDEVGEN:BRIDGE pci=0000:00:01.0 modprobe_rc=0 args= msg=\n"
+                       "VDEVGEN:SPIDEV dev=spi0.0 modalias=spi:other compatible=x,other driver=\n")
+    assert not spi.enumerated(rep, f)[0]
+
+
+def test_platform_mfd_child_and_enumeration():
+    from vdevgen.analysis.facts import DriverFacts
+    plat = registry.get("platform")
+    src = ('static const struct of_device_id gf_of[] = { { .compatible = "google,goldfish-rtc" }, {} };\n'
+           'static struct platform_driver gf = { .probe = gf_probe, .driver = { .name = "goldfish_rtc", '
+           '.of_match_table = gf_of } };\nmodule_platform_driver(gf);\n')
+    ids = plat.extract_ids(src, {})
+    assert ids and ids[0].fields == {"compatible": "google,goldfish-rtc"}
+    f = DriverFacts(module="rtc-goldfish", source_kind="intree", bus="platform", ids=ids)
+    assert not plat.attach_problem(f)
+    rep = report.parse("VDEVGEN:BRIDGE pci=0000:00:01.0 modprobe_rc=0 args= msg=\n"
+                       "VDEVGEN:PLATDEV dev=f000000000.device modalias=of:NdeviceT(null)Cgoogle,goldfish-rtc "
+                       "compatible=google,goldfish-rtc driver=goldfish_rtc\n")
+    assert plat.enumerated(rep, f)[0]
+    # an MFD child: its parent driver creates it, with resources it shares
+    info = plat.extract_info(src + "struct foo *ddata = dev_get_drvdata(pdev->dev.parent);\n", {})
+    f2 = DriverFacts(module="foo", source_kind="intree", bus="platform", ids=ids, bus_info=info)
+    assert info.get("mfd_child") and plat.attach_problem(f2)
+
+
+def test_devtree_overlay_source():
+    from vdevgen.buses import devtree
+    code = ('/* vdevgen-dt:\n    compatible = "acme,foo";\n    clocks = <&vdevgen_clk 0>;\n*/\n'
+            '/* vdevgen-clock-rates: 24000000 */\nint x;\n')
+    parts = devtree.extract(code)
+    assert 'compatible = "acme,foo";' in parts["dt"] and parts["clock-rates"].strip() == "24000000"
+    spi = devtree.overlay_source("spi", parts)
+    assert "/plugin/;" in spi and "vdevgen-spi" in spi and "reg = <0>;" in spi
+    assert "clock-frequencies = <24000000>" in spi
+    plat = devtree.overlay_source("platform", parts)
+    assert "vdevgen-bus" in plat and "device@0" in plat and 'compatible = "acme,foo";' in plat
+    assert devtree.extract("int x;")["dt"] == ""
+
+
+def test_rtc_report_is_data():
+    rep = report.parse("VDEVGEN:RTC since_epoch=1700000005\n")
+    assert rep.sensors["rtc.since_epoch"] == "1700000005" and rep.data_observed()
+    rep = report.parse("VDEVGEN:RTC since_epoch=cat: read error: Invalid argument\n")
+    assert not rep.data_observed()
+
+
+def test_ids_from_module_aliases():
+    from vdevgen.analysis.modalias import ids_from_aliases
+    usb = ids_from_aliases("usb", ["usb:v15A4p9020d*dc*dsc*dp*ic*isc*ip*in*",
+                                   "usb:v*p*d*dc*dsc*dp*icE0isc01ip01in*"])
+    assert usb[0].fields == {"vendor": "0x15a4", "product": "0x9020"}
+    assert usb[1].fields == {"if_class": "0xe0", "if_subclass": "0x01", "if_protocol": "0x01"}
+    pci = ids_from_aliases("pci", ["pci:v000010ECd00008139sv*sd*bc*sc*i*", "pci:v*d*sv*sd*bc0Csc03i30*"])
+    assert pci[0].fields == {"vendor": "0x10ec", "device": "0x8139"}
+    assert pci[1].fields == {"class": "0x0c0330", "class_mask": "0xffffff"}
+    assert ids_from_aliases("sdio", ["sdio:c*v037Ad7668*"])[0].fields == {"vendor": "0x037a", "device": "0x7668"}
+    i2c = ids_from_aliases("i2c", ["i2c:lm75", "of:N*T*Cnational,lm75C*", "of:N*T*Cnational,lm75"])
+    assert [i.fields for i in i2c] == [{"name": "lm75"}, {"compatible": "national,lm75"}]
+    assert ids_from_aliases("usb", ["pci:v000010ECd00008139sv*sd*bc*sc*i*"]) == []
+
+
+def test_module_aliases_read_from_ko(tmp_path):
+    from vdevgen.analysis.modalias import find_ko, module_aliases
+    ko = tmp_path / "kernel/drivers/x/foo_bar.ko"
+    ko.parent.mkdir(parents=True)
+    ko.write_bytes(b"\x7fELF....license=GPL\x00alias=usb:v1234p5678d*dc*dsc*dp*ic*isc*ip*in*\x00"
+                   b"alias=usb:v1234p5678d*dc*dsc*dp*ic*isc*ip*in*\x00depends=\x00")
+    assert find_ko("foo-bar", tmp_path) == ko
+    assert module_aliases(ko) == ["usb:v1234p5678d*dc*dsc*dp*ic*isc*ip*in*"]
+
+
+def test_placeholder_firmware(tmp_path):
+    import subprocess
+    from vdevgen.analysis import firmware
+    drv = tmp_path / "drv"
+    drv.mkdir()
+    (drv / "a.c").write_text('MODULE_FIRMWARE("vendor/fw_a.bin");\n#define N "fw_%d.bin"\n'
+                             'int f(void) { return request_firmware(&fw, "found.bin", dev); }\n')
+    (tmp_path / "found.bin").write_bytes(b"real")
+    plan = firmware.make_plan([drv / "a.c"], drv)
+    assert "found.bin" in plan.found
+    assert plan.placeholders == ["vendor/fw_a.bin"]       # a printf pattern gets no placeholder
+    dest = tmp_path / "out"
+    firmware.stage(plan, dest)
+    assert (dest / "found.bin").read_bytes() == b"real"
+    assert (dest / "vendor/fw_a.bin").stat().st_size == firmware.PLACEHOLDER_BYTES
+    assert not firmware.write_placeholder(dest, "found.bin")          # a real file wins
+    assert firmware.make_plan([drv / "a.c"], drv, placeholders=False).placeholders == []
+    assert not firmware.concrete("../etc/x.bin") and not firmware.concrete("fw_%d.bin")
+    cpio = tmp_path / "p.cpio"
+    cpio.write_bytes(firmware.placeholder_cpio(["mediatek/x.bin"]))
+    out = subprocess.run(["cpio", "-it"], stdin=cpio.open("rb"), capture_output=True, text=True)
+    if out.returncode == 0:
+        assert "lib/firmware/mediatek/x.bin" in out.stdout.split()
+    assert firmware.failed_loads("Direct firmware load for vendor/fw_7.bin failed with error -2\n"
+                                 "Direct firmware load for regulatory.db failed with error -2\n",
+                                 [], any_name=True) == ["vendor/fw_7.bin"]
+
+
+def test_kconfig_takes_compile_test_for_other_arch(tmp_path):
+    from vdevgen.analysis.kconfig import Kconfig
+    (tmp_path / "Kconfig").write_text('''
+config COMPILE_TEST
+	bool "compile test"
+config RTC_X
+	tristate "x"
+	depends on ARCH_MEDIATEK || COMPILE_TEST
+''')
+    plan, problems = Kconfig(tmp_path, "x86").resolve(["RTC_X"], {})
+    assert plan == [("COMPILE_TEST", "y")] and problems == []
+
+
+def test_qemu_crash_signal_and_feedback():
+    """a QEMU that dies of a signal is reported as a crash with its backtrace,
+    not as "did not boot" with an empty console"""
+    from types import SimpleNamespace
+    from vdevgen.dockerenv import ExecResult
+    from vdevgen.pipeline.stages import Stage, evaluate
+    from vdevgen.run.vm import crash_signal
+    assert crash_signal(ExecResult(139, "")) == "SIGSEGV"
+    assert crash_signal(ExecResult(134, "")) == "SIGABRT"
+    assert crash_signal(ExecResult(1, "")) == ""
+    assert crash_signal(ExecResult(-1, "", timed_out=True)) == ""
+    assert crash_signal(ExecResult(-9, "")) == ""          # killed by us (cancel)
+    facts = SimpleNamespace(data_path_functions=lambda: [])
+    rep = report.parse("")
+    bt = "Thread 3 received signal SIGSEGV\n#0 usb_desc_get_descriptor () at hw/usb/desc.c:648"
+    ev = evaluate(rep, "", facts, registry.get("usb"), {}, generated=True, require_hooks=False,
+                  qemu_crash="SIGSEGV", qemu_backtrace=bt)
+    assert ev.failed == Stage.S2_BOOT and "crashed with SIGSEGV" in ev.details and "desc.c:648" in ev.details
+    ev = evaluate(rep, "", facts, registry.get("usb"), {}, generated=True, require_hooks=False)
+    assert "did not start" in ev.details
+
+
+def test_usb_prompt_requires_handle_attach():
+    from pathlib import Path
+    t = (Path(__file__).parents[1] / "prompts/buses/usb.md.j2").read_text()
+    assert "uc->handle_attach = usb_desc_attach" in t

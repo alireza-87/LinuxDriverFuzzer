@@ -34,8 +34,12 @@ if [[ -n "$fwdir" ]]; then
     cp -a "$fwdir/." "$stage/lib/firmware/"
     log "firmware: $(find "$stage/lib/firmware" -type f | wc -l) files installed in /lib/firmware"
 fi
+if grep -q '^CONFIG_ARM64=y' "$kout/.config"; then cc=aarch64-linux-gnu-gcc; else cc=gcc; fi
+# exercises an RTC driver's alarm interrupt (the agent's rtc case)
+mkdir -p "$stage/bin"
+$cc -static -nostdlib -ffreestanding -fno-builtin -fno-stack-protector -fno-pie -no-pie -O2 \
+    -o "$stage/bin/vdevgen-rtcalarm" "$agent/rtcalarm.c" || die "vdevgen-rtcalarm did not build"
 if [[ -n "$nrs" ]]; then
-    if grep -q '^CONFIG_ARM64=y' "$kout/.config"; then cc=aarch64-linux-gnu-gcc; else cc=gcc; fi
     grep -q '^CONFIG_SECCOMP_FILTER=y' "$kout/.config" || die "ENOSYS needs CONFIG_SECCOMP_FILTER=y in the kernel"
     mkdir -p "$stage/bin" "$stage/sbin" "$stage/etc"
     $cc -static -nostdlib -ffreestanding -fno-builtin -fno-stack-protector -fno-pie -no-pie -O2 \

@@ -104,7 +104,7 @@ class I2cBus(BusPlugin):
     def qemu_parent_type(self) -> str:
         return "TYPE_I2C_SLAVE"
 
-    def device_args(self, type_name: str, props_help: str, facts=None) -> list[str]:
+    def device_args(self, type_name: str, props_help: str, facts=None, out_dir=None) -> list[str]:
         addr = self.address(facts) if facts is not None else f"0x{DEFAULT_ADDR:02x}"
         return ["-device", f"{type_name},bus={SMBUS_ID},address={addr}"]
 

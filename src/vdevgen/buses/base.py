@@ -57,8 +57,16 @@ class BusPlugin(ABC):
     def qemu_parent_type(self) -> str:
         return ""
 
-    def device_args(self, type_name: str, props_help: str, facts: "DriverFacts | None" = None) -> list[str]:
+    def device_args(self, type_name: str, props_help: str, facts: "DriverFacts | None" = None,
+                    out_dir: Path | None = None) -> list[str]:
+        """QEMU arguments attaching the device; `out_dir`: the iteration's
+        folder (files prepare_device made there)"""
         return ["-device", type_name]
+
+    def prepare_device(self, code: str, out_dir: Path, ksrc: Path) -> str:
+        """after the device compiled: build what else attaching it needs into
+        `out_dir` (e.g. a device-tree overlay); "" or an error for the LLM"""
+        return ""
 
     def extract_info(self, text: str, defines: dict[str, str]) -> dict:
         """bus-specific facts from the driver source (stored in facts.bus_info)"""

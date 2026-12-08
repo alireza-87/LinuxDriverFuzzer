@@ -241,7 +241,7 @@ def fuzz_kernel(run_dir: Path, rec: RunRecord, arch: str, log) -> tuple[ktree.Ke
     incremental build when the fuzz kernel is already built). Runs made
     before the split already booted a fuzz-flavor kernel: they are used as
     they are."""
-    from ..pipeline.runner import prepare_kernel, resolve_driver
+    from ..pipeline.runner import needs_bridge, prepare_kernel, resolve_driver
     tree = ktree.for_run(run_dir, arch)
     if tree.flavor == "fuzz":
         kimage = next((run_dir / "kernel").glob("*Image*"), None) or kernel.image(arch, tree)
@@ -255,7 +255,8 @@ def fuzz_kernel(run_dir: Path, rec: RunRecord, arch: str, log) -> tuple[ktree.Ke
     fw = run_dir / "firmware"
     kimage = prepare_kernel(arch, src, ft, work=out, kdir=out, initrd=out / "initrd.img",
                             fw_dir=fw if fw.is_dir() else None, log=log,
-                            rebuild_tree=True)     # incremental: never a stale fuzz kernel (no re-copy)
+                            rebuild_tree=True,     # incremental: never a stale fuzz kernel (no re-copy)
+                            bridge=needs_bridge(rec.bus))
     return ft, kimage, out / "initrd.img"
 
 

@@ -112,6 +112,11 @@ def build_external(arch: str, project: Path, dest: Path, log=None,
     return r, kos
 
 
+def modroot(arch: str, tree: KernelTree | None = None) -> Path:
+    """the tree's installed modules (lib/modules/<release>/...)"""
+    return _t(arch, tree).build / "modroot"
+
+
 def make_initrd(arch: str, out: Path, extra_kos: list[Path] | None = None, log=None,
                 tree: KernelTree | None = None, enosys: list[int] | None = None,
                 firmware: Path | None = None) -> dockerenv.ExecResult:

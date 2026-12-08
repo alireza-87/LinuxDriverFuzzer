@@ -1,0 +1,68 @@
+# SPI specifics
+
+- Headers: `"hw/ssi/ssi.h"` (SSIPeripheral, SSIPeripheralClass) and `"qemu/module.h"`. The
+  instance struct starts with `SSIPeripheral parent_obj;`; in `class_init` use
+  `SSIPeripheralClass *k = SSI_PERIPHERAL_CLASS(klass);` and set `k->realize`,
+  `k->transfer`, `k->cs_polarity` (`SSI_CS_LOW` for the usual active-low chip select) and
+  optionally `k->set_cs` (called with `select` true/false when the driver asserts/releases chip
+  select: reset the command state machine there, as a real chip does on CS).
+- The device is attached as `{{ device_cmdline }}`: the vdevgen bridge (a PCI device) hosts an
+  SPI controller with your device on chip select 0. In the guest, the bridge's helper registers
+  the SPI controller and creates the SPI device from your device-tree node (below), so the
+  driver probes it with that node's `compatible`; without a node it is created by name
+  (`{{ kernel_args }}`) and the driver gets no device-tree properties.
+- Match table of the driver:
+{% for id in facts.ids[:12] %}  - `{{ id.short() }}`
+{% endfor %}{% if facts.ids|length > 12 %}  - ... {{ facts.ids|length - 12 }} more
+{% endif %}
+- What the device sees: every word the driver shifts out is one `transfer(dev, val)` call while
+  chip select is asserted; the return value is the word shifted in at the same time (SPI is
+  full duplex). Words are `bits_per_word` wide (8 unless the driver sets more). A
+  `spi_write_then_read(cmd, n, rx, m)` is n transfers whose return values are ignored, then m
+  transfers (the device sees `val` = 0) whose return values are the response, all within one
+  chip select. Track the protocol state (command byte, address, byte index) in the state
+  struct and reset it in `set_cs` when chip select is released.
+- Interrupt line (if the driver requests `spi->irq`): declare it in `realize` with
+  `qdev_init_gpio_out(DEVICE(s), &s->irq, 1);` and drive it with `qemu_set_irq(s->irq, level)`.
+  It reaches the driver as device-tree interrupt 0 (`interrupts = <0>;`), level-sensitive:
+  keep it asserted while the device's status says an interrupt is pending.
+- GPIO lines the driver uses (reset, ready, data-ready pins): `gpios = <&vdevgen_gpio N flags>`
+  in the node. The driver's output levels arrive at your device if it declares named inputs
+  `qdev_init_gpio_in_named(DEVICE(s), handler, "vdevgen-gpio-in", 32)`; levels the driver reads
+  come from named outputs `qdev_init_gpio_out_named(DEVICE(s), s->gpio, "vdevgen-gpio-out", 32)`.
+- Device-tree node: write the properties of the device's node (what the driver reads with
+  `of_*`/`device_property_*` calls) in a comment in the C file, exactly in this form:
+  ```c
+  /* vdevgen-dt:
+      compatible = "vendor,chip";            (one the driver matches; required)
+      spi-max-frequency = <1000000>;
+      interrupts = <0>;                      (only if the driver uses an interrupt)
+      clocks = <&vdevgen_clk 0>;             (any index; every clock accepts any rate)
+      resets = <&vdevgen_rst 0>;
+      reset-gpios = <&vdevgen_gpio 0 GPIO_ACTIVE_LOW>;
+      vendor,some-property = <1>;            (whatever the driver requires)
+  */
+  ```
+  Do not write `reg` (the harness sets `reg = <0>`). Clocks run at 24 MHz unless you list rates
+  per clock index: `/* vdevgen-clock-rates: 32768 24000000 */`. Supplies (`*-supply`) need no
+  property: missing regulators are replaced by dummies. Macros from `<dt-bindings/gpio/gpio.h>`
+  and `<dt-bindings/interrupt-controller/irq.h>` are available.
+- Fuzz-source API on SPI: every word the driver receives is a `transfer()` return value. Pass
+  it through `VDEV_FUZZ_DATA` (samples, measurements, payload) or `VDEV_FUZZ_REG`
+  (identification, status, configuration, lengths) with a point name per register, e.g.
+  `return VDEV_FUZZ_DATA("reg.TEMP", word, 1);`. No MMIO, PIO or DMA on SPI: the MMIO/DMA
+  example of the fuzz-source section above does not apply.
+- "Data on its own": the measured values or incoming data change over time (a QEMU timer every
+  10–100 ms of virtual time), so successive reads differ; with an interrupt line, raise it when
+  new data is ready, once the driver has enabled it.
+- Keep all state in the device's state struct (no heap pointers): every fuzz testcase restores
+  that struct from a snapshot. Reset to power-on values in a reset handler registered with
+  `device_class_set_legacy_reset(dc, x_reset)`. Do not set `dc->vmsd`.
+- Reference: a working SPI peripheral from this exact QEMU tree. Use its includes, callbacks
+  and API patterns, not its behaviour:
+
+{% for path, code in references %}`{{ path }}`:
+```c
+{{ code }}
+```
+{% endfor %}

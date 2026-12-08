@@ -81,7 +81,7 @@ class PciBus(BusPlugin):
     def qemu_parent_type(self) -> str:
         return "TYPE_PCI_DEVICE"
 
-    def device_args(self, type_name: str, props_help: str, facts=None) -> list[str]:
+    def device_args(self, type_name: str, props_help: str, facts=None, out_dir=None) -> list[str]:
         opts = type_name
         if re.search(r"^\s*netdev=", props_help, re.M):
             return ["-netdev", "user,id=vdevnet0", "-device", f"{opts},netdev=vdevnet0"]

@@ -21,6 +21,8 @@ class DriverSpec(BaseModel):
     firmware: list[str] = Field(default_factory=list)   # folders installed into /lib/firmware
     firmware_auto: bool = True        # custom drivers: look for the named firmware files
                                       # in the project and its parent folder
+    firmware_placeholders: bool = True  # a requested firmware file found nowhere is installed
+                                        # as a zero-filled placeholder (analysis/firmware.py)
 
 
 class RunConfig(BaseModel):
@@ -76,6 +78,7 @@ class RunRecord(BaseModel):
     best_iteration: int | None = None
     best_stage: int = 0
     seconds: float = 0.0
+    placeholder_firmware: list[str] = Field(default_factory=list)   # zero-filled stand-ins installed
 
     @property
     def best_stage_name(self) -> str:

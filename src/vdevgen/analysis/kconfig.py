@@ -118,23 +118,22 @@ def _value(node, val) -> str:
     return "n"
 
 
-def _fixes(node, val) -> list[str] | None:
-    """Symbols that, enabled, make `node` true; None if that needs disabling something."""
+def _fixes(node, val, can=lambda n: True) -> list[str] | None:
+    """Symbols that, enabled, make `node` true; None if that needs disabling
+    something, or a symbol `can` rejects (e.g. not defined for this arch:
+    `ARCH_MEDIATEK || COMPILE_TEST` on x86 takes COMPILE_TEST)."""
     if _value(node, val) != "n":
         return []
     kind = node[0]
     if kind == "sym":
         name = node[1].strip("\"'")
-        return None if name in ("n",) else [name]
+        return None if name in ("n",) or not can(name) else [name]
     if kind == "and":
-        a, b = _fixes(node[1], val), _fixes(node[2], val)
+        a, b = _fixes(node[1], val, can), _fixes(node[2], val, can)
         return None if a is None or b is None else a + b
     if kind == "or":
-        for side in (node[1], node[2]):
-            f = _fixes(side, val)
-            if f is not None:
-                return f
-        return None
+        opts = [f for f in (_fixes(node[1], val, can), _fixes(node[2], val, can)) if f is not None]
+        return min(opts, key=len) if opts else None
     return None   # "not X" / comparisons: would need disabling or a specific value
 
 
@@ -255,7 +254,7 @@ class Kconfig:
             best: list[str] | None = None
             for d in s.deps:   # any definition whose dependencies can be met
                 node = _Expr(_tokens(d), cur).parse()
-                f = _fixes(node, cur)
+                f = _fixes(node, cur, lambda n: n in self.syms)
                 if f is not None and (best is None or len(f) < len(best)):
                     best = f
             if best is None:

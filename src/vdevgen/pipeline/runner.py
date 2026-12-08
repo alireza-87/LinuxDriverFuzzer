@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Callable
 
 from .. import dockerenv
-from ..analysis import firmware
+from ..analysis import firmware, modalias
 from ..analysis.facts import DriverFacts, analyze, source_bundle
 from ..analysis.source import DriverSource, from_custom, from_intree
 from ..buses import registry as buses
@@ -182,8 +182,10 @@ class Pipeline:
         if not bus.implemented:
             raise NotEligible(bus.not_implemented_reason())
         problem = bus.attach_problem(facts)
-        if problem:
+        if problem and facts.ids:
             raise NotEligible(f"{bus.title}: {problem}")
+        # no IDs from the source: maybe its table uses the driver's own macros;
+        # decided again with the compiled module's aliases (after the build)
         fw_plan = firmware_plan(src, cfg.driver)
         for line in firmware_lines(fw_plan):
             self.log(line)
@@ -201,9 +203,13 @@ class Pipeline:
         self.check_cancel()
         self.stage(0, "driver", "running")
         fw_dir = None
-        if fw_plan.files:
+        if fw_plan.files or fw_plan.placeholders:
             fw_dir = run_dir / "firmware"       # under runs/: visible to the builder container
             firmware.stage(fw_plan, fw_dir)
+        rec.placeholder_firmware = list(fw_plan.placeholders)
+        if fw_plan.placeholders:
+            self.log(f"firmware placeholders ({firmware.PLACEHOLDER_BYTES >> 10} KiB of zeros, found nowhere): "
+                     + ", ".join(fw_plan.placeholders))
 
         def warn(w: str) -> None:
             self.log(f"WARNING: {w}")
@@ -211,7 +217,23 @@ class Pipeline:
         initrd = run_dir / "initrd.img"
         kimage = prepare_kernel(arch, src, tree, work=run_dir, kdir=run_dir / "kernel", initrd=initrd,
                                 fw_dir=fw_dir, log=self.log, build_log=self.build_log, warn=warn,
-                                rebuild_tree=tree.custom and not self.tree_ready)
+                                rebuild_tree=tree.custom and not self.tree_ready,
+                                bridge=needs_bridge(facts.bus))
+        # the IDs the kernel really matches: the compiled module's aliases (the
+        # source's table may use macros the regexes cannot read)
+        ko = modalias.find_ko(src.module, run_dir / "driver-build", run_dir / "prebuilt",
+                              kernel.modroot(arch, tree))
+        if ko is not None:
+            aids = modalias.ids_from_aliases(facts.bus, modalias.module_aliases(ko))
+            if len(aids) > len(facts.ids):
+                self.log(f"device IDs from the compiled module {ko.name}: {len(aids)} "
+                         f"(the source's match table gave {len(facts.ids)})")
+                facts.ids = aids
+                (run_dir / "facts.json").write_text(facts.model_dump_json(indent=2))
+        if problem:
+            problem = bus.attach_problem(facts)
+            if problem:
+                raise NotEligible(f"{bus.title}: {problem}")
         self.stage(0, "driver", "ok", src.module)
 
         # 3. prompt ----------------------------------------------------------
@@ -240,6 +262,9 @@ class Pipeline:
         prev_cut_off = False
         best_stage = -1
         prev_fw_sig = None      # (reached, functions hit, missing firmware) of the last iteration
+        prev_ph_sig = None      # the same, with placeholder firmware installed
+        fw_call = firmware.loads_firmware(firmware.source_text(src.all_files()))
+        vm_initrd = initrd      # + an appended cpio of placeholders added between iterations
 
         for n in range(1, cfg.max_iterations + 1):
             self.check_cancel()
@@ -268,7 +293,10 @@ class Pipeline:
             self.stage(n, "llm", "running", f"{cfg.backend}:{cfg.model}")
             try:
                 resp = backend.generate(LLMRequest(system=system, prompt=prompt, model=cfg.model,
-                                                   options={**cfg.options, "_cancel": self.cancel}),
+                                                   options={**cfg.options, "_cancel": self.cancel,
+                                                            "_live": lambda d: self.on_event(
+                                                                "llm_live", {**d, "iteration": n,
+                                                                             "max": cfg.max_iterations})}),
                                         progress=lambda m: self.stage(n, "llm", "running", m))
             except LLMError as e:
                 self.check_cancel()
@@ -286,6 +314,27 @@ class Pipeline:
             for w in resp.warnings:
                 self.log(f"LLM warning: {w}")
             prev_cut_off = resp.meta.get("done_reason") == "length"
+            # the real prompt size: if it leaves too little of the context for the
+            # answer (dense source such as register tables tokenizes far worse than
+            # the ~3.5 chars/token estimate), trim the driver source for the next
+            # iterations with the measured ratio
+            opts = resp.meta.get("options") or {}
+            num_ctx, num_pred = int(opts.get("num_ctx") or 0), int(opts.get("num_predict") or 0)
+            if num_ctx and resp.input_tokens:
+                min_room = min(num_pred or num_ctx // 3, num_ctx // 3)
+                excess = resp.input_tokens - (num_ctx - min_room)
+                if excess > 0 and stats.get("chars"):
+                    ratio = (len(system) + len(prompt)) / resp.input_tokens
+                    new_chars = int(stats["chars"] - excess * ratio * 1.15)
+                    if new_chars > 2000:
+                        driver_text, stats = source_bundle(src, facts, int(new_chars / 3.5))
+                        rec.source_stats = stats
+                        system, initial = prompting.render_initial(facts, bus, driver_text, stats, arch,
+                                                                   prof.machine,
+                                                                   linux_version=kernel.release(arch, tree))
+                        self.log(f"prompt used {resp.input_tokens} of {num_ctx} context tokens "
+                                 f"({ratio:.1f} chars/token), leaving {num_ctx - resp.input_tokens} for the "
+                                 f"answer: driver source trimmed to {stats['chars']} chars for the next iterations")
             self.stage(n, "llm", "ok", f"{resp.seconds:.0f}s, in={resp.input_tokens} out={resp.output_tokens}")
 
             code = codeparse.extract_c(resp.text)
@@ -332,13 +381,23 @@ class Pipeline:
                     self.stage(n, "S1_COMPILE", "fail", b.errors.splitlines()[0][:160] if b.errors else "")
                     self._finish_iter(it, t_it)
                     continue
+                # what else attaching the device needs (SPI/platform: its device-tree overlay)
+                perr = bus.prepare_device(code, it_dir, tree.src)
+                if perr:
+                    it.reached, it.failed = Stage.NONE, Stage.S1_COMPILE
+                    it.summary = "device-tree node error"
+                    prev_eval = Stage.NONE
+                    prev_failure = ("S1_COMPILE", Stage.S1_COMPILE.title, perr, [])
+                    self.stage(n, "S1_COMPILE", "fail", "device-tree node does not compile")
+                    self._finish_iter(it, t_it)
+                    continue
                 self.stage(n, "S1_COMPILE", "ok", f"{b.seconds:.0f}s")
 
                 self.check_cancel()
                 self.stage(n, "VM", "running", "booting")
                 props = device_properties(None, arch, type_name)
-                spec = VMSpec(arch=arch, kernel=kimage, initrd=initrd, module=src.module,
-                              device_args=bus.device_args(type_name, props, facts),
+                spec = VMSpec(arch=arch, kernel=kimage, initrd=vm_initrd, module=src.module,
+                              device_args=bus.device_args(type_name, props, facts, out_dir=it_dir),
                               device_append=bus.kernel_args(type_name, facts),
                               fuzz_trace=it_dir / "fuzz-trace.txt",
                               memory=settings().run.vm_memory, smp=settings().run.vm_smp,
@@ -347,11 +406,28 @@ class Pipeline:
                 vm = run_verify(spec, timeout=cfg.vm_timeout_s)
                 (it_dir / "serial.log").write_text(vm.output)
                 rep = rreport.parse(vm.output)
+                crash, bt = ("", "")
+                if not rep.booted:
+                    from ..run.vm import crash_backtrace, crash_signal
+                    crash = crash_signal(vm)
+                    if crash:
+                        self.stage(n, "VM", "running", f"QEMU crashed ({crash}): backtrace under gdb")
+                        self.log(f"QEMU crashed with {crash} (exit {vm.exit_code}); re-running under gdb")
+                        bt = crash_backtrace(spec)
+                        # the generated file's own lines at its first frame
+                        m = re.search(r"/hw/vdevgen/gen/[^:\s]+:(\d+)", bt)
+                        if m:
+                            src_lines = code.splitlines()
+                            ln = int(m.group(1))
+                            lo, hi = max(1, ln - 6), min(len(src_lines), ln + 3)
+                            bt += (f"\n\nYour device file around line {ln}:\n" + "\n".join(
+                                f"{'>' if i == ln else ' '}{i:5d}  {src_lines[i - 1]}" for i in range(lo, hi + 1)))
+                        (it_dir / "qemu-crash.txt").write_text(f"exit {vm.exit_code} ({crash})\n{bt}\n")
                 if vm.timed_out:
                     rep.kernel_issues.append(f"VM timed out after {cfg.vm_timeout_s}s (hang?)")
                 points = rreport.parse_fuzz_trace(it_dir / "fuzz-trace.txt")
                 ev = evaluate(rep, vm.output, facts, bus, points, generated=True,
-                              require_hooks=cfg.require_fuzz_hooks)
+                              require_hooks=cfg.require_fuzz_hooks, qemu_crash=crash, qemu_backtrace=bt)
                 fatal = sorted(rreport.fatal_issues(ev.kernel_issues),
                                key=lambda l: l.split("]", 1)[0] if l.startswith("[") else "~")
                 if fatal and (ev.reached >= target or not rep.finished):
@@ -406,8 +482,46 @@ class Pipeline:
                              f"({len(ev.kernel_issues)} lines, see iter-{n:02d}/serial.log); the device works")
                 rec.status = "success"
                 return
-            fw_missing = firmware.failed_loads(vm.output, fw_plan.names) \
-                if fw_plan.names and ev.reached >= Stage.S2_BOOT else []
+            fw_missing = firmware.failed_loads(vm.output, fw_plan.names, any_name=True) \
+                if fw_call and ev.reached >= Stage.S2_BOOT else []
+            # firmware requested under a name found nowhere (often built at run
+            # time): a placeholder from the next iteration on
+            new_ph = [f for f in fw_missing if firmware.concrete(f) and f not in rec.placeholder_firmware] \
+                if cfg.driver.firmware_placeholders else []
+            if new_ph:
+                rec.placeholder_firmware += new_ph
+                fw_dir = run_dir / "firmware"   # the campaign's initrd takes it from here too
+                for f in new_ph:
+                    firmware.write_placeholder(fw_dir, f)
+                vm_initrd = run_dir / "initrd-fw.img"
+                base = initrd.read_bytes()
+                vm_initrd.write_bytes(base + b"\0" * (-len(base) % 4)
+                                      + firmware.placeholder_cpio(rec.placeholder_firmware))
+                self.log(f"the driver requested firmware found nowhere: {', '.join(new_ph)}; installed as "
+                         "placeholders (zeros) from the next iteration on")
+                ev.hints.append(f"The driver could not load firmware file(s) {', '.join(new_ph)}. From the next "
+                                "test on the guest has zero-filled placeholder files under those names: the "
+                                "driver will upload them to your device, which must accept any content.")
+                fw_missing = [f for f in fw_missing if f not in new_ph]
+                prev_fw_sig = prev_ph_sig = None
+            elif rec.placeholder_firmware and ev.failed is not None and ev.failed <= Stage.S5_IFACE:
+                # a driver that checks the content rejects the placeholder: the
+                # same failure twice, with the driver talking about its firmware
+                talk = firmware.mentions_firmware(l for l in rep.dmesg.splitlines()
+                                                  if src.module.replace("-", "_") in l.replace("-", "_")
+                                                  or l in rep.probe_errors)
+                sig = firmware.stuck_signature(ev.reached, [f for f, h in rep.hits.items() if h],
+                                               rec.placeholder_firmware) if talk else None
+                ev.hints.append(f"Firmware file(s) {', '.join(rec.placeholder_firmware)} are placeholders "
+                                "(zero bytes; no real file exists here). The device cannot change what the "
+                                "driver reads from them; make it accept any upload.")
+                if firmware.blocked_by_firmware(prev_ph_sig, sig):
+                    raise Blocked(
+                        f"two different devices failed the same way at {ev.failed.name}, with the driver "
+                        f"reporting firmware problems ({talk[-1].strip()[:160]}): it most likely rejects the "
+                        f"placeholder firmware ({', '.join(rec.placeholder_firmware)}). Give the folder with "
+                        "the real files (--firmware DIR, or the firmware field in the TUI) and run again")
+                prev_ph_sig = sig
             if fw_missing and ev.failed is not None and ev.failed <= Stage.S5_IFACE:
                 ev.hints.append(f"The driver could not load firmware file(s) {', '.join(fw_missing)}: the guest "
                                 "has no such file. Your device cannot change that; if the driver can continue "
@@ -456,12 +570,13 @@ def file_log(path: Path, log) -> Callable[[str], None]:
 
 def prepare_kernel(arch: str, src: DriverSource, tree: "ktree.KernelTree", work: Path, kdir: Path,
                    initrd: Path, fw_dir: Path | None, log, build_log=None, warn=None,
-                   rebuild_tree: bool = False) -> Path:
+                   rebuild_tree: bool = False, bridge: bool = False) -> Path:
     """Build `tree` (its flavor: gen for device generation, fuzz for a
     campaign) with the driver: an in-tree driver's CONFIG_=m, or a custom
     project built against it. Copies the kernel image to `kdir` (with
     kernelrelease and tree.json) and assembles `initrd` (modules, driver,
-    firmware, syscall filter). Logs go to `work`/*.log. Returns the image.
+    firmware, syscall filter; with `bridge`, the vdevgen bridge helper module
+    for SPI/platform devices). Logs go to `work`/*.log. Returns the image.
     Raises NotEligible when the driver does not build."""
     build_log = build_log or (lambda path: file_log(path, log))
     warn = warn or (lambda w: log(f"WARNING: {w}"))
@@ -489,6 +604,14 @@ def prepare_kernel(arch: str, src: DriverSource, tree: "ktree.KernelTree", work:
                                                  module=src.module, sources=list(src.files))
             if not r.ok or not extra_kos:
                 extra_kos = prebuilt_module(src, arch, tree, r.output, work / "prebuilt", warn)
+        if bridge:
+            log("building the vdevgen bridge helper module (SPI/platform devices)")
+            r, kos = kernel.build_external(arch, paths().agent / "kmod", work / "bridge-build",
+                                           log=build_log(work / "bridge-build.log"), tree=tree)
+            if not r.ok or not kos:
+                raise RuntimeError("the vdevgen bridge helper module does not build against this kernel"
+                                   + _first_error(r.output, ": ") + f" (see {work.name}/bridge-build.log)")
+            extra_kos += kos
         kdir.mkdir(parents=True, exist_ok=True)
         kimage = kdir / kernel.image(arch, tree).name
         shutil.copy2(kernel.image(arch, tree), kimage)
@@ -505,6 +628,15 @@ def prepare_kernel(arch: str, src: DriverSource, tree: "ktree.KernelTree", work:
         if not r.ok:
             raise RuntimeError("initrd assembly failed")
     return kimage
+
+
+def needs_bridge(bus: str | None) -> bool:
+    """the bus attaches its devices through the vdevgen bridge (buses/bridge.py)"""
+    from ..buses.bridge import BridgeBus
+    try:
+        return isinstance(buses.get(bus), BridgeBus) if bus else False
+    except KeyError:
+        return False
 
 
 def prebuilt_module(src: DriverSource, arch: str, tree, build_output: str, pre: Path, warn) -> list[Path]:
@@ -556,7 +688,8 @@ def firmware_plan(src: DriverSource, spec: DriverSpec | None = None) -> "firmwar
     """the firmware files a run installs for this driver (analysis/firmware.py)"""
     project = Path(src.project) if src.kind.value == "custom" and src.project else None
     return firmware.make_plan(src.all_files(), project, list(spec.firmware) if spec else [],
-                              auto=spec.firmware_auto if spec else True)
+                              auto=spec.firmware_auto if spec else True,
+                              placeholders=spec.firmware_placeholders if spec else True)
 
 
 def firmware_lines(plan: "firmware.Plan") -> list[str]:
