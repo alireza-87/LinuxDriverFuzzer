@@ -39,3 +39,16 @@ temperature = 0.2
 num_predict = 40960
 think = true
 timeout_s = 3600
+
+[telemetry]
+# OpenTelemetry traces through OpenLIT (https://github.com/openlit/openlit): start its
+# stack (`docker compose up -d` in the openlit repo; UI on :3000) and vdevgen sends
+# every run there. When nothing listens at the endpoint, tracing stays off.
+enabled = true
+otlp_endpoint = "http://127.0.0.1:4318"
+application_name = "vdevgen"
+environment = "default"
+# prompts and answers on the LLM spans (driver source + generated device; large)
+capture_content = true
+# GPU load / memory / power metrics (needs nvidia-ml-py)
+gpu_stats = true

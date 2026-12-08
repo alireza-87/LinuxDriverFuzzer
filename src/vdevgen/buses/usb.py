@@ -51,7 +51,10 @@ class UsbBus(BusPlugin):
     name, title = "usb", "USB"
     implemented = True
     arches = ("x86_64",)
-    registration = (r"\bmodule_usb_driver\s*\(", r"\busb_register\s*\(", r"\bstruct\s+usb_driver\b")
+    # USB-serial chip drivers (ftdi_sio, pl2303, ch341, ...) register through the usbserial
+    # core, which makes the usb_driver for them
+    registration = (r"\bmodule_usb_driver\s*\(", r"\busb_register\s*\(", r"\bstruct\s+usb_driver\b",
+                    r"\bmodule_usb_serial_driver\s*\(", r"\busb_serial_register_drivers\s*\(")
     prompt_template = "buses/usb.md.j2"
     id_headers = ("include/uapi/linux/usb/ch9.h", "include/uapi/linux/hid.h", "include/linux/usb/cdc.h")
 
@@ -62,6 +65,7 @@ class UsbBus(BusPlugin):
         ids = []
         macros = function_macros(text)
         for _, body in matchable_id_tables(text, "usb_device_id", "usb"):
+            body = expand_macros(body, macros, set(_MACROS))   # entries written as the driver's macros
             for entry in re.findall(r"\{([^{}]*(?:\([^()]*\)[^{}]*)*)\}", body):
                 entry = expand_macros(entry.strip(), macros, set(_MACROS)).strip()
                 if not entry or entry in ("0,", "0", ",", ""):

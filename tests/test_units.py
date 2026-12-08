@@ -631,3 +631,43 @@ def test_usb_prompt_requires_handle_attach():
     from pathlib import Path
     t = (Path(__file__).parents[1] / "prompts/buses/usb.md.j2").read_text()
     assert "uc->handle_attach = usb_desc_attach" in t
+
+
+def test_usb_serial_drivers_are_usb_tty_drivers():
+    """usb-serial chip drivers register through the usbserial core (no usb_driver of
+    their own) and get their tty from it: USB bus, `tty` interface, IDs from the table"""
+    import re
+    from pathlib import Path
+    from types import SimpleNamespace
+    import jinja2
+    from vdevgen.analysis.facts import SUBSYSTEM_PATTERNS
+    text = """
+static const struct usb_device_id id_table[] = {
+	{ USB_DEVICE(0x1a86, 0x7523) },
+	{ },
+};
+MODULE_DEVICE_TABLE(usb, id_table);
+static struct usb_serial_driver ch341_device = { .driver = { .name = "ch341-uart" }, .id_table = id_table };
+static struct usb_serial_driver * const serial_drivers[] = { &ch341_device, NULL };
+module_usb_serial_driver(serial_drivers, id_table);
+"""
+    bus, _ = registry.detect(text)
+    assert bus == "usb"
+    assert [i.fields for i in registry.get("usb").extract_ids(text, {})] == [{"vendor": "0x1a86", "product": "0x7523"}]
+    assert re.search(SUBSYSTEM_PATTERNS["tty"], text)
+    assert registry.detect("ret = usb_serial_register_drivers(drivers, KBUILD_MODNAME, ids);")[0] == "usb"
+    # the USB prompt explains the serial port only for tty drivers
+    env = jinja2.Environment(loader=jinja2.FileSystemLoader(Path(__file__).parents[1] / "prompts"))
+    render = lambda subs: env.get_template("buses/usb.md.j2").render(
+        facts=SimpleNamespace(subsystems=subs, ids=[]), device_cmdline="-device x", references=[])
+    assert "/dev/ttyUSB0" in render(["tty"]) and "/dev/ttyUSB0" not in render(["input"])
+
+
+def test_agent_reads_ttys_raw_on_one_open():
+    from pathlib import Path
+    t = (Path(__file__).parents[1] / "rootfs/agent/init").read_text()
+    case = t[t.index("        tty)"):]
+    case = case[:case.index(";;")]
+    assert "stty raw -echo clocal min 0 time 10" in case and '<> "/dev/$devname"' in case
+    code = "\n".join(l.split("#")[0] for l in case.splitlines())
+    assert "timeout" not in code              # a `timeout` command is skipped in fuzz mode

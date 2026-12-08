@@ -11,3 +11,5 @@ typer==0.29.3           # CLI
 tree-sitter==0.27.0     # C parsing of driver sources
 tree-sitter-c==0.24.2
 filelock==4.3.2         # cross-process locks on the shared QEMU / kernel trees
+openlit==1.45.0         # OpenTelemetry LLM observability (traces to an OpenLIT stack)
+nvidia-ml-py==13.615.71     # GPU metrics for OpenLIT (pynvml)

@@ -269,6 +269,8 @@ for p in $BOUND; do
         sub=$(basename "$(readlink "$s")")
         name=$(basename "$d")
         devname=$(grep '^DEVNAME=' "$d/uevent" 2>/dev/null | cut -d= -f2)
+        # seen already from another bound device (a usb-serial tty: under the interface and its port)
+        grep -q " $d\$" $IFACES && continue
         r "IFACE subsystem=$sub name=$name devname=$devname path=$d"
         echo "$sub $name ${devname:--} $d" >> $IFACES
     done
@@ -318,6 +320,25 @@ exercise() {
             ;;
         watchdog)
             r "SKIP subsystem=watchdog (opening it would arm it)"
+            ;;
+        tty)
+            [ -n "$devname" ] && [ -c "/dev/$devname" ] || return
+            # fuzzing: the port is held open (FUZZ-HOLD below), which reads; only transmit here,
+            # changing the settings would end the holder's read
+            if [ "$MODE" = fuzz ]; then
+                printf 'vdevgen\r\n' > "/dev/$devname" 2>/dev/null
+                return
+            fi
+            # raw: in line mode a read returns only whole lines; -echo: received bytes are not
+            # sent back; clocal: open does not wait for carrier; min 0 time 10: a read returns
+            # after 1 s without data, so this never blocks (no `timeout`: it runs in fuzz mode too)
+            # All on one open of the port, so the settings hold whatever the driver does on close.
+            # Opening starts the driver's receive path; the line written is its transmit path.
+            n=$( { stty raw -echo clocal min 0 time 10 2>/tmp/stty.err
+                   printf 'vdevgen\r\n' >&0
+                   dd bs=256 count=16 2>/dev/null; } <> "/dev/$devname" | wc -c)
+            [ -s /tmp/stty.err ] && r "LOG stty /dev/$devname: $(head -c 200 /tmp/stty.err | tr '\n' ' ')"
+            r "READ subsystem=$sub dev=/dev/$devname bytes=$n"
             ;;
         bluetooth)
             # user space receives HCI traffic through a raw HCI socket (hcidump)
@@ -385,6 +406,13 @@ if [ "$MODE" = fuzz ]; then
             r "FUZZ-QUIET $name"
         done < $IFACES
     fi
+    # serial ports: hold each one open (raw, blocking read) from before the snapshot, so the
+    # driver's receive path runs for every testcase, not only while the loop happens to read
+    while read -r sub name devname d; do
+        [ "$sub" = tty ] && [ "$devname" != "-" ] && [ -c "/dev/$devname" ] || continue
+        { stty raw -echo clocal min 1 time 0 2>/dev/null; exec cat > /dev/null; } <> "/dev/$devname" &
+        r "LOG FUZZ-HOLD /dev/$devname open for the campaign"
+    done < $IFACES
     r "FUZZ-READY module=$MODULE"
     [ "$FUZZLOOP" = 0 ] && while true; do sleep 3600; done
     # sensors (hwmon/iio): read the attributes with the shell's own `read`,

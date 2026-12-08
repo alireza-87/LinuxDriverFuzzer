@@ -251,6 +251,7 @@ def run(name: str, on_event: EventFn | None = None, cancel: threading.Event | No
     driver_done {i, n, result}, every pipeline event of the current driver
     (with "bench_key" added), bench_done {counts, report}."""
     from ..build import kernel, ktree
+    from .. import telemetry
     from ..llm import registry as llms
     from ..pipeline.runner import Pipeline, resolve_driver
     from . import report as breport
@@ -312,8 +313,16 @@ def run(name: str, on_event: EventFn | None = None, cancel: threading.Event | No
                 pipe = Pipeline(cfg, on_event=lambda k, data: ev(k, {**data, "bench_key": d.key}),
                                 cancel=cancel, tree_ready=tree_ready)
                 user_ev("pipeline", {"pipeline": pipe})     # e.g. the TUI, to record it on quit
-                rec = pipe.run()
-                res = result_from_record(d, rec, spec)
+                # tracing: the driver's run trace sits under a span tagged with the benchmark
+                with telemetry.span("vdevgen.bench.driver", **{
+                        "vdevgen.benchmark": name, "vdevgen.driver": module, "vdevgen.bench_index": i,
+                        "vdevgen.backend": spec.backend, "vdevgen.model": spec.model}) as bsp:
+                    rec = pipe.run()
+                    res = result_from_record(d, rec, spec)
+                    telemetry.set_attrs(bsp, **{"vdevgen.outcome": res.outcome, "vdevgen.bus": res.bus,
+                                                "vdevgen.best_stage": res.best_stage_name,
+                                                "vdevgen.success_iteration": res.success_iteration,
+                                                "vdevgen.reason": res.reason})
             except Exception as e:
                 log(traceback.format_exc())
                 res = BenchResult(key=d.key, label=d.label, module=module, outcome="error",

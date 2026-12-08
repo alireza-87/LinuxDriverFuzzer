@@ -31,6 +31,9 @@ class PciBus(BusPlugin):
         macros = function_macros(text)
         std = {"PCI_DEVICE", "PCI_VDEVICE", "PCI_DEVICE_SUB", "PCI_DEVICE_CLASS", "PCI_DEVICE_DATA"}
         for body in id_tables(text, "pci_device_id"):
+            # entries written as the driver's own macros, e.g. INTEL_E1000_ETHERNET_DEVICE(0x1000),
+            # only get their braces when expanded
+            body = expand_macros(body, macros, std)
             for entry in re.findall(r"\{([^{}]*(?:\([^()]*\)[^{}]*)*)\}", body):
                 entry = expand_macros(entry.strip(), macros, std).strip()
                 if not entry or entry in ("0,", "0", "", ","):

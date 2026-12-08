@@ -166,9 +166,21 @@ pytest -q tests                    # units + TUI smoke; the e2e tests need Docke
      benchmark this means drivers that used to stop early as not eligible now run their
      iterations (and spend tokens) with placeholders; turn the switch off to keep the old
      behaviour.
-   - *Benchmark: many drivers*: tick any number of kernel-tree drivers (search and bus filter;
-     the selection survives both; **Select shown**, **Clear all**). **Random** with a number N
-     selects N random drivers among those the list shows (the current search and bus); picks
+   - *Benchmark: many drivers*: tick any number of kernel-tree drivers (search, bus and class
+     filter; the selection survives them; **Select shown**, **Clear all**).
+     - **Class** lists the bus's device classes with their driver counts: input, net, video,
+       dvb, storage, hid, sound, hwmon, ..., or *other* for drivers that register none of them.
+       A driver's classes come from the interfaces its source registers
+       (`input_register_device`, `register_netdev`, `video_register_device`, ...).
+     - **skip in QEMU** (on by default) leaves out drivers whose device QEMU already emulates,
+       e.g. e1000, rtl8139, usb-storage, usbhid, the xHCI/EHCI controllers, tmp105-type sensors.
+       The model may recall QEMU's real device. Lists mark these drivers `[in QEMU: <file>]`.
+       The match compares the driver's ID table with the IDs, classes, type names and
+       device-tree compatibles in QEMU's source, so it's a heuristic: the mark names the QEMU
+       file, so you can check it.
+
+     **Random** with a number N
+     selects N random drivers among those the list shows (the current search, bus and class); picks
      made under another filter stay, so a sample per bus is: bus *i2c*, N, **Random**, then
      *pci*, **Random**, and so on. Pressing it again draws that filter's sample anew. Optionally from another
      kernel source tree (**Load tree** lists its drivers), or pick a folder whose subfolders
@@ -233,7 +245,7 @@ vdevgen fuzz-status <run-id>                # campaigns, execs, crashes
 | S3_ENUM | the kernel enumerates the device with IDs from the driver's match table |
 | S4_PROBE | the driver's `probe()` succeeds (device bound in sysfs), both at load and again after an unbind/bind (see coverage below); the feedback says which of the two failed |
 | S5_IFACE | the driver's interface appears (net device, `/dev` node, hwmon, input, ...) |
-| S6_DATA | data reaches user space *and* at least one PAYLOAD fuzz point was hit. Data checks exist for net, input, hwmon, iio, block, rtc, char/misc/tty and bluetooth (HCI packets captured by `hcidump` on a raw HCI socket). For other interfaces the run's target is lowered to S5 automatically |
+| S6_DATA | data reaches user space *and* at least one PAYLOAD fuzz point was hit. Data checks exist for net, input, hwmon, iio, block, rtc, char/misc, tty (raw mode, see USB) and bluetooth (HCI packets captured by `hcidump` on a raw HCI socket). For other interfaces the run's target is lowered to S5 automatically |
 
 If QEMU itself dies at S2 (a crash in the generated device, often in a handler the guest's
 driver triggers during boot), vdevgen re-runs that boot once under gdb. The model then gets
@@ -355,6 +367,38 @@ fuzzing work on it.
   as single runs do. The kernel image changes, so older runs' fuzz campaigns lose built-in
   kernel scope (their modules still work).
 
+## Observability (OpenLIT)
+
+vdevgen sends OpenTelemetry traces and GPU metrics to [OpenLIT](https://github.com/openlit/openlit)
+when its stack runs (`git clone https://github.com/openlit/openlit && cd openlit && docker compose up -d`;
+dashboard on http://127.0.0.1:3000). Tracing starts by itself whenever something answers at
+`otlp_endpoint`; otherwise it stays off. The TUI log says which, e.g. "OpenLIT: tracing to ...".
+
+| Span | Contents |
+|---|---|
+| `vdevgen.bench.driver` | one per benchmark driver: benchmark name, outcome, best stage, working iteration |
+| `vdevgen.run` | driver, backend, model, target, status, best stage, iterations, time |
+| `vdevgen.iteration` | stage reached and failed, summary, tokens, LLM time, coverage |
+| `vdevgen.llm` | prompt size, tokens, LLM time, warnings, done reason; Claude runs also carry GenAI attributes (model, tokens, cost) |
+| `chat <model>` | Ollama call, from OpenLIT's instrumentation: model, tokens, time to first token, time per token, prompt and answer |
+| `vdevgen.compile`, `vdevgen.vm` | build result and time; QEMU exit code |
+
+GPU metrics (load, memory, power, temperature) come from `nvidia-ml-py`.
+
+Notes:
+- OpenLIT's HTTP-client instrumentation stays off, so Docker API calls don't become spans.
+- OpenLIT opens the span for a streamed Ollama call only when the stream ends, so its
+  duration is about 0. Use `gen_ai.server.time_to_first_token` and `time_per_output_token`,
+  or the parent `vdevgen.llm` span.
+- OpenTelemetry/OpenLIT warnings go to `<work>/telemetry.log`, never to the terminal.
+
+Settings: `[telemetry]` in [`config/defaults.toml`](config/defaults.toml):
+- `enabled` and `otlp_endpoint`;
+- `capture_content`: prompts and answers on the spans; large, as they contain the driver source;
+- `gpu_stats`.
+
+`VDEVGEN_TELEMETRY=0` turns tracing off for one process (the test suite sets it).
+
 ## Fair comparison between backends
 
 Every backend gets the same system prompt, user prompt, source budget and feedback, and is
@@ -371,7 +415,9 @@ This keeps your own plugins, skills and CLAUDE.md out of the prompt. For Ollama,
 always set explicitly. Prompt truncation and CPU offload are detected and recorded as warnings.
 
 **Contamination:** if a driver's device already exists in QEMU (e1000, rtl8139, ...), the
-model may recall it from training. Use such drivers only as positive controls.
+model may recall it from training. Use such drivers only as positive controls. The driver
+lists mark them `[in QEMU: ...]`, and the benchmark picker leaves them out unless you turn
+**skip in QEMU** off.
 
 ## Prompt templates
 
@@ -739,6 +785,29 @@ that endpoint (cleared in `ep_stopped`): data left queued when a driver reopens
 completes its first transfer before e.g. btusb is ready, and btusb then never
 reads the endpoint again (found with the self-test device, traced with QEMU's
 `usb_xhci_*` events).
+
+**USB-serial drivers** (ftdi_sio, pl2303, ch341, cp210x, ... in `drivers/usb/serial`)
+register through the usbserial core (`module_usb_serial_driver`), which makes their
+`usb_driver`. vdevgen counts that as USB registration and gives these drivers the `tty`
+interface, which the core creates for them (`/dev/ttyUSB0`). Kconfig turns on
+`CONFIG_USB_SERIAL` as a dependency.
+
+The guest agent exercises every tty in raw mode, all on one open of the port: `stty raw
+-echo clocal min 0 time 10`, then one line written (the transmit path), then the read.
+- A tty in its default line mode returns only whole lines, so raw mode is needed.
+- `min 0 time 10` makes a read return after 1 s without data, so it never blocks.
+
+S6 then counts the bytes that reached user space. While fuzzing, each tty is held open
+from before the snapshot, so the driver's receive path runs for every testcase.
+
+Checked by replaying a hand-written CH341 device:
+- **Device that streams text on bulk IN:** reaches S6 on the first iteration, and the
+  134 bytes read equal the 134 bytes of the payload fuzz point.
+- **Silent device:** fails S6 with "no inbound data", without hanging.
+
+ch341 hands its received bytes to the usbserial core, so its coverage while fuzzing
+comes from the control responses. Drivers with their own receive function (ftdi_sio,
+pl2303, ...) parse the fuzzed bytes themselves.
 
 ## I2C / SMBus
 

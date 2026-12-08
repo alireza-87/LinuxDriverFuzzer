@@ -126,12 +126,22 @@ class OllamaDefaults(BaseModel):
     timeout_s: int = 3600
 
 
+class TelemetryDefaults(BaseModel):
+    enabled: bool = True
+    otlp_endpoint: str = "http://127.0.0.1:4318"
+    application_name: str = "vdevgen"
+    environment: str = "default"
+    capture_content: bool = True
+    gpu_stats: bool = True
+
+
 class Settings(BaseModel):
     versions: Versions
     run: RunDefaults = RunDefaults()
     prompt: PromptDefaults = PromptDefaults()
     claude: ClaudeDefaults = ClaudeDefaults()
     ollama: OllamaDefaults = OllamaDefaults()
+    telemetry: TelemetryDefaults = TelemetryDefaults()
 
 
 def _load_versions(path: Path) -> Versions:
@@ -165,6 +175,7 @@ def settings() -> Settings:
         prompt=PromptDefaults(**defaults.get("prompt", {})),
         claude=ClaudeDefaults(**llm.get("claude", {})),
         ollama=OllamaDefaults(**llm.get("ollama", {})),
+        telemetry=TelemetryDefaults(**defaults.get("telemetry", {})),
     )
 
 

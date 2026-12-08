@@ -34,6 +34,24 @@ from .widgets.terminal import TerminalPane
 
 STAGE_ROWS = ["analyze", "driver", "llm", *[s.name for s in Stage if s != Stage.NONE]]
 BUSES = [("all buses", ""), ("PCI", "pci"), ("USB", "usb"), ("I2C", "i2c"), ("SDIO", "sdio"), ("SPI", "spi"), ("platform", "platform")]
+CLASS_ALL = [("all classes", "")]
+
+
+def class_options(index, bus: str | None, skip_qemu: bool = False) -> list[tuple[str, str]]:
+    """the Class dropdown: classes of the drivers on `bus`, most common first"""
+    from ..analysis import kernel_index
+    return CLASS_ALL + [(f"{c} ({n})", c) for c, n in kernel_index.class_counts(index, bus, skip_qemu)]
+
+
+def driver_row(d) -> Text:
+    """one line of a driver list: module, bus, classes, path; drivers QEMU already emulates marked"""
+    t = Text(f"{d.module:<20} {d.bus:<8} {(','.join(d.classes) or 'other')[:16]:<16} {d.rel_dir}",
+             no_wrap=True, overflow="ellipsis")
+    if d.qemu:
+        t.append(f"  [in QEMU: {d.qemu}]", style="yellow")
+    return t
+
+
 STATUS_MARK = {"ok": "[green]✓ ok[/]", "fail": "[red]✗ fail[/]", "running": "[yellow]… running[/]",
                "cancelled": "[dim]■ cancelled[/]", "": ""}
 
@@ -60,7 +78,8 @@ class VdevgenApp(App):
     #search_row, #path_row, #buttons, #session_buttons, #fuzz_buttons { height: auto; }
     #fuzz_info { height: auto; color: $text-muted; width: 1fr; padding-top: 1; }
     #drv_search { width: 1fr; }
-    #drv_bus { width: 18; }
+    #drv_bus, #drv_class, #bench_bus, #bench_class { width: 1fr; }
+    #bench_skip_qemu_box Label { padding: 1 0 0 1; width: 1fr; }
     #custom_path { width: 1fr; }
     #custom_ksrc, #custom_fw, #bench_fw { width: 1fr; }
     #ksrc_row { height: auto; }
@@ -72,7 +91,6 @@ class VdevgenApp(App):
     #bench_search, #bench_dir, #bench_ksrc, #out_dir { width: 1fr; }
     #bench_n { width: 12; }
     #out_info { color: $text-muted; height: auto; }
-    #bench_bus { width: 18; }
     #bench_list, #bench_dirlist { height: 12; }
     #bench_count { color: $text-muted; height: auto; }
     #bench_top { height: auto; }
@@ -180,7 +198,9 @@ class VdevgenApp(App):
         with Vertical(id="intree"):
             with Horizontal(id="search_row"):
                 yield Input(placeholder="search module / path / CONFIG_", id="drv_search")
+            with Horizontal(classes="brow"):
                 yield Select(BUSES, value="", allow_blank=False, id="drv_bus")
+                yield Select(CLASS_ALL, value="", allow_blank=False, id="drv_class")
             yield OptionList(id="drv_list")
         with Vertical(id="custom"):
             with Horizontal(id="path_row"):
@@ -215,7 +235,14 @@ class VdevgenApp(App):
             with Vertical(id="bench_kernel_box"):
                 with Horizontal(classes="brow"):
                     yield Input(placeholder="search module / path / CONFIG_", id="bench_search")
+                with Horizontal(classes="brow"):
                     yield Select(BUSES, value="", allow_blank=False, id="bench_bus")
+                    yield Select(CLASS_ALL, value="", allow_blank=False, id="bench_class")
+                with Horizontal(classes="brow", id="bench_skip_qemu_box"):
+                    yield Switch(value=True, id="bench_skip_qemu",
+                                 tooltip="leave out drivers whose device QEMU already emulates (e1000, "
+                                         "usb-storage, ...): the model may recall QEMU's real device")
+                    yield Label("skip drivers QEMU already emulates")
                 yield SelectionList(id="bench_list")
                 with Horizontal(classes="brow"):
                     yield Button("Select shown", id="bench_all")
@@ -223,7 +250,7 @@ class VdevgenApp(App):
                 with Horizontal(classes="brow"):
                     yield Input(placeholder="N", id="bench_n", type="integer")
                     yield Button("Random", id="bench_random",
-                                 tooltip="select N random drivers among those the search/bus filter "
+                                 tooltip="select N random drivers among those the search/bus/class filter "
                                          "shows (replaces earlier picks within that filter only)")
                     yield Button("Load tree", id="bench_load",
                                  tooltip="list the drivers of the kernel source tree above")
@@ -300,6 +327,10 @@ class VdevgenApp(App):
         self.load_models("claude")
         self.refresh_bench_pick()
         self.query_one("#drv_search", Input).focus()
+        from .. import telemetry
+        telemetry.setup()                     # no-op if the CLI already did it
+        on, why = telemetry.status()
+        self.log_line(f"OpenLIT: {why}" + (" (dashboard: http://127.0.0.1:3000)" if on else ""))
 
     def log_line(self, text: str) -> None:
         self.query_one("#log", RichLog).write(text)
@@ -317,14 +348,18 @@ class VdevgenApp(App):
 
     def _index_ready(self, idx) -> None:
         self.index = idx
-        self.query_one("#drv_info", Static).update(f"{len(idx)} kernel drivers indexed — search and pick one")
+        n_qemu = sum(1 for d in idx if d.qemu)
+        self.query_one("#drv_info", Static).update(f"{len(idx)} kernel drivers indexed ({n_qemu} for devices QEMU "
+                                                   "already emulates) — search and pick one")
+        self._set_class_options("#drv_class", idx, self.query_one("#drv_bus", Select).value or None)
         self.refresh_driver_list()
 
     def refresh_driver_list(self) -> None:
         from ..analysis import kernel_index
         q = self.query_one("#drv_search", Input).value
         bus = self.query_one("#drv_bus", Select).value or None
-        res = kernel_index.search(self.index, q, bus, limit=300)
+        cls = self.query_one("#drv_class", Select).value or None
+        res = kernel_index.search(self.index, q, bus, limit=300, cls=cls)
         ol = self.query_one("#drv_list", OptionList)
         ol.clear_options()
         seen: set[str] = set()
@@ -333,16 +368,30 @@ class VdevgenApp(App):
             if d.key in seen:      # the list widget needs unique ids
                 continue
             seen.add(d.key)
-            opts.append(Option(Text(f"{d.module:<20} {d.bus:<8} {d.rel_dir}", no_wrap=True, overflow="ellipsis"),
-                               id=d.key))
+            opts.append(Option(driver_row(d), id=d.key))
         ol.add_options(opts)
         self._shown = {d.key: d for d in res}
 
     @on(Input.Changed, "#drv_search")
-    @on(Select.Changed, "#drv_bus")
+    @on(Select.Changed, "#drv_class")
     def _search_changed(self) -> None:
         if self.index:
             self.refresh_driver_list()
+
+    @on(Select.Changed, "#drv_bus")
+    def _drv_bus_changed(self) -> None:
+        if self.index:
+            self._set_class_options("#drv_class", self.index, self.query_one("#drv_bus", Select).value or None)
+            self.refresh_driver_list()
+
+    def _set_class_options(self, sel_id: str, index, bus: str | None, skip_qemu: bool = False) -> None:
+        """refill a Class dropdown for the bus; the chosen class stays if the bus has it"""
+        sel = self.query_one(sel_id, Select)
+        cur = sel.value
+        opts = class_options(index, bus, skip_qemu)
+        with sel.prevent(Select.Changed):
+            sel.set_options(opts)
+            sel.value = cur if cur in {v for _, v in opts} else ""
 
     @on(OptionList.OptionHighlighted, "#drv_list")
     @on(OptionList.OptionSelected, "#drv_list")
@@ -362,7 +411,7 @@ class VdevgenApp(App):
         if kind == "k_bench":
             if not self.bench_index and self.index:
                 self.bench_index = self.index
-                self.refresh_bench_list()
+                self._bench_bus_changed()
             self.update_bench_count()
 
     @on(Button.Pressed, "#browse")
@@ -621,8 +670,10 @@ class VdevgenApp(App):
         from ..analysis import kernel_index
         q = self.query_one("#bench_search", Input).value
         bus = self.query_one("#bench_bus", Select).value or None
+        cls = self.query_one("#bench_class", Select).value or None
+        skip = self.query_one("#bench_skip_qemu", Switch).value
         shown: dict = {}
-        for d in kernel_index.search(self.bench_index, q, bus, limit=len(self.bench_index)):
+        for d in kernel_index.search(self.bench_index, q, bus, limit=len(self.bench_index), cls=cls, skip_qemu=skip):
             shown.setdefault(d.key, d)
         return list(shown.values())
 
@@ -630,15 +681,40 @@ class VdevgenApp(App):
         sl = self.query_one("#bench_list", SelectionList)
         sl.clear_options()
         shown = {d.key: d for d in self.bench_matches()}
-        opts = [Selection(Text(f"{d.module:<20} {d.bus:<8} {d.rel_dir}", no_wrap=True, overflow="ellipsis"),
-                          d.key, d.key in self.bench_selected) for d in shown.values()]
+        opts = [Selection(driver_row(d), d.key, d.key in self.bench_selected) for d in shown.values()]
         self._bench_shown = shown
         sl.add_options(opts)
         self.update_bench_count()
 
     @on(Input.Changed, "#bench_search")
-    @on(Select.Changed, "#bench_bus")
+    @on(Select.Changed, "#bench_class")
     def _bench_search_changed(self) -> None:
+        self.refresh_bench_list()
+
+    @on(Switch.Changed, "#bench_skip_qemu")
+    def _bench_skip_qemu_changed(self) -> None:
+        """on: drivers QEMU already emulates leave the selection too (hiding them
+        is not enough: picks survive filter changes), and their names are logged"""
+        if self.query_one("#bench_skip_qemu", Switch).value:
+            self._drop_qemu_selected()
+        self._bench_bus_changed()
+
+    def _drop_qemu_selected(self) -> list:
+        dropped = [d for d in self.bench_selected.values() if d.qemu]
+        for d in dropped:
+            self.bench_selected.pop(d.key, None)
+        if dropped:
+            names = ", ".join(d.module for d in dropped)
+            self.notify(f"left out {len(dropped)} selected drivers QEMU already emulates: {names}", timeout=12)
+            self.log_line(f"skip in QEMU: left out {len(dropped)} selected drivers:")
+            for d in dropped:
+                self.log_line(f"  {d.module} ({d.bus}): {d.qemu}")
+        return dropped
+
+    @on(Select.Changed, "#bench_bus")
+    def _bench_bus_changed(self) -> None:
+        self._set_class_options("#bench_class", self.bench_index, self.query_one("#bench_bus", Select).value or None,
+                                self.query_one("#bench_skip_qemu", Switch).value)
         self.refresh_bench_list()
 
     @on(SelectionList.SelectedChanged, "#bench_list")
@@ -682,7 +758,7 @@ class VdevgenApp(App):
             return
         shown = self.bench_matches()
         if not shown:
-            self.notify("no drivers shown: change the search or the bus", severity="warning")
+            self.notify("no drivers shown: change the search, bus or class", severity="warning")
             return
         for d in shown:
             self.bench_selected.pop(d.key, None)
@@ -762,7 +838,7 @@ class VdevgenApp(App):
         if not ks:
             self.bench_index, self.bench_index_root = self.index, None
             self.bench_selected.clear()
-            self.refresh_bench_list()
+            self._bench_bus_changed()
             return
         from ..build import ktree
         try:
@@ -787,7 +863,7 @@ class VdevgenApp(App):
     def _bench_index_ready(self, root: str, idx) -> None:
         self.bench_index, self.bench_index_root = idx, root
         self.bench_selected.clear()          # keys of another tree
-        self.refresh_bench_list()
+        self._bench_bus_changed()
         self.notify(f"{len(idx)} drivers in {root}")
 
     @on(Button.Pressed, "#browse_bench_dir")
@@ -836,6 +912,8 @@ class VdevgenApp(App):
             return "folder", drivers, str(Path(folder).expanduser().resolve()) if folder else None, ks
         if ks and self.bench_index_root != ks:
             raise ValueError("press Load tree to list the drivers of that kernel tree first")
+        if self.query_one("#bench_skip_qemu", Switch).value:
+            self._drop_qemu_selected()       # whatever was picked before the switch went on
         drivers = suite.drivers_from_index(list(self.bench_selected.values()), ks)
         for d in drivers:
             d.spec.firmware = list(fw)

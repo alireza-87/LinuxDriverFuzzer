@@ -58,7 +58,14 @@
   cancels its transfers (interface closed, driver unbound). Data still queued when the driver
   reopens completes its very first transfer at once, before many drivers are ready for it
   (they then stop reading that endpoint).
-- **No MMIO, PIO or DMA on USB**: the MMIO/DMA example of the fuzz-source section above does not
+{% if "tty" in facts.subsystems %}- **Serial port**: the driver's port appears as a tty (`/dev/ttyUSB0`, `/dev/ttyACM0`). The test
+  opens it in raw mode, writes a line (bulk OUT) and reads what arrives. Opening it makes the
+  driver set up the line (control requests for baud rate, line control, modem lines: answer
+  them as the chip does, a STALL usually fails the open) and start reading the bulk IN
+  endpoint (some drivers poll an interrupt IN endpoint for modem status too). The bytes you
+  queue on bulk IN reach user space once the driver strips its framing: if the chip puts
+  status bytes in front of each packet, add them as the driver's receive function expects.
+{% endif %}- **No MMIO, PIO or DMA on USB**: the MMIO/DMA example of the fuzz-source section above does not
   apply. Here every byte the driver receives is IN data: interrupt, bulk and isochronous IN
   transfers and control IN responses. Each goes through `vdev_fuzz_buf()` on the local buffer
   right before `usb_packet_copy()` (PAYLOAD for data the driver consumes: events, packets,

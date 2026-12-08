@@ -20,6 +20,8 @@ con = Console()
 
 @app.callback(invoke_without_command=True)
 def main(ctx: typer.Context) -> None:
+    from . import telemetry
+    telemetry.setup()          # OpenLIT tracing when its endpoint answers; silent otherwise
     if ctx.invoked_subcommand is None:
         tui()
 
@@ -30,6 +32,8 @@ def tui() -> None:
     from .tui.app import VdevgenApp
     app_ = VdevgenApp()
     app_.run()
+    from . import telemetry
+    telemetry.flush()
     if app_.running:
         # a run was aborted on quit: its worker thread may still be inside a
         # blocking call; exit without joining it (state was saved in abort_run)

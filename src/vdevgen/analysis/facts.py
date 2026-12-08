@@ -21,7 +21,9 @@ SUBSYSTEM_PATTERNS: dict[str, str] = {
     "block": r"\b(add_disk|device_add_disk|blk_mq_alloc_disk|register_blkdev)\s*\(",
     "misc": r"\b(misc_register)\s*\(",
     "char": r"\b(cdev_add|register_chrdev|__register_chrdev|alloc_chrdev_region)\s*\(",
-    "tty": r"\b(uart_add_one_port|tty_port_register_device|tty_register_driver)\s*\(",
+    # usb-serial chip drivers get their tty (/dev/ttyUSBn) from the usbserial core
+    "tty": r"\b(uart_add_one_port|tty_port_register_device|tty_register_driver|module_usb_serial_driver|"
+           r"usb_serial_register_drivers)\s*\(",
     "sound": r"\b(snd_card_new|snd_card_register)\s*\(",
     "rtc": r"\b(devm_rtc_register_device|devm_rtc_device_register)\s*\(",
     "watchdog": r"\b(devm_)?watchdog_register_device\s*\(",

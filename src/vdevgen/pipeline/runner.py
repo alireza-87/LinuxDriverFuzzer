@@ -22,7 +22,9 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable
 
-from .. import dockerenv
+from contextlib import ExitStack
+
+from .. import dockerenv, telemetry
 from ..analysis import firmware, modalias
 from ..analysis.facts import DriverFacts, analyze, source_bundle
 from ..analysis.source import DriverSource, from_custom, from_intree
@@ -128,6 +130,14 @@ class Pipeline:
                                       versions={"qemu": v.qemu, "linux": v.linux, "buildroot": v.buildroot})
         self._save()
         self.on_event("run_started", {"id": rid, "dir": str(run_dir)})
+        # tracing (OpenLIT): one trace per run, a child span per iteration
+        run_span_stack = ExitStack()
+        run_span = run_span_stack.enter_context(telemetry.span(
+            "vdevgen.run", **{"vdevgen.run_id": rid, "vdevgen.driver": src.module, "vdevgen.arch": cfg.arch,
+                              "vdevgen.backend": cfg.backend, "vdevgen.model": cfg.model,
+                              "vdevgen.target_stage": cfg.target_stage,
+                              "vdevgen.max_iterations": cfg.max_iterations}))
+        self._iter_span_stack: ExitStack | None = None
         try:
             self._run(src, rec, run_dir)
         except Cancelled:
@@ -147,6 +157,13 @@ class Pipeline:
             self.log(f"ERROR: {rec.error}")
             (run_dir / "error.txt").write_text(traceback.format_exc())
         rec.seconds = time.monotonic() - t_run
+        self._end_iter_span()
+        telemetry.set_attrs(run_span, **{"vdevgen.status": rec.status, "vdevgen.bus": rec.bus,
+                                         "vdevgen.best_stage": Stage(rec.best_stage).name,
+                                         "vdevgen.best_iteration": rec.best_iteration,
+                                         "vdevgen.iterations": len(rec.iterations), "vdevgen.error": rec.error,
+                                         "vdevgen.seconds": round(rec.seconds, 1)})
+        run_span_stack.close()
         self._save()
         self.on_event("run_done", {"id": rid, "status": rec.status, "best_stage": rec.best_stage})
         return rec
@@ -273,6 +290,10 @@ class Pipeline:
             it = IterationRecord(n=n, started=datetime.now())
             rec.iterations.append(it)
             t_it = time.monotonic()
+            self._end_iter_span()
+            self._iter_span_stack = ExitStack()
+            self._iter_span = self._iter_span_stack.enter_context(
+                telemetry.span("vdevgen.iteration", **{"vdevgen.iteration": n, "vdevgen.driver": src.module}))
             self.on_event("iteration", {"n": n, "max": cfg.max_iterations})
 
             # prompt for this iteration
@@ -292,12 +313,16 @@ class Pipeline:
             # LLM -------------------------------------------------------
             self.stage(n, "llm", "running", f"{cfg.backend}:{cfg.model}")
             try:
-                resp = backend.generate(LLMRequest(system=system, prompt=prompt, model=cfg.model,
-                                                   options={**cfg.options, "_cancel": self.cancel,
-                                                            "_live": lambda d: self.on_event(
-                                                                "llm_live", {**d, "iteration": n,
-                                                                             "max": cfg.max_iterations})}),
-                                        progress=lambda m: self.stage(n, "llm", "running", m))
+                with telemetry.span("vdevgen.llm", **{"vdevgen.backend": cfg.backend,
+                                                      "vdevgen.model": cfg.model,
+                                                      "vdevgen.prompt_chars": len(system) + len(prompt)}) as lsp:
+                    resp = backend.generate(
+                        LLMRequest(system=system, prompt=prompt, model=cfg.model,
+                                   options={**cfg.options, "_cancel": self.cancel,
+                                            "_live": lambda d: self.on_event(
+                                                "llm_live", {**d, "iteration": n, "max": cfg.max_iterations})}),
+                        progress=lambda m: self.stage(n, "llm", "running", m))
+                    telemetry.llm_attrs(lsp, cfg.backend, cfg.model, resp)
             except LLMError as e:
                 self.check_cancel()
                 it.llm_error = str(e)
@@ -367,7 +392,9 @@ class Pipeline:
             self.stage(n, "S1_COMPILE", "running")
             with qemu.lock():
                 qemu.install_device(filename, code)
-                b = qemu.build(filename=filename)
+                with telemetry.span("vdevgen.compile", **{"vdevgen.file": filename}) as csp:
+                    b = qemu.build(filename=filename)
+                    telemetry.set_attrs(csp, **{"vdevgen.ok": b.ok, "vdevgen.seconds": round(b.seconds, 1)})
                 (it_dir / "build.log").write_text(b.output)
                 it.build_ok, it.build_seconds = b.ok, b.seconds
                 if not b.ok:
@@ -403,7 +430,10 @@ class Pipeline:
                               memory=settings().run.vm_memory, smp=settings().run.vm_smp,
                               settle_s=settings().run.settle_s, exercise_s=settings().run.exercise_s)
                 (it_dir / "qemu-cmdline.txt").write_text(dockerenv.shell_join(spec.argv()))
-                vm = run_verify(spec, timeout=cfg.vm_timeout_s)
+                with telemetry.span("vdevgen.vm", **{"vdevgen.mode": "verify"}) as vsp:
+                    vm = run_verify(spec, timeout=cfg.vm_timeout_s)
+                    telemetry.set_attrs(vsp, **{"vdevgen.exit_code": vm.exit_code,
+                                                "vdevgen.timed_out": vm.timed_out})
                 (it_dir / "serial.log").write_text(vm.output)
                 rep = rreport.parse(vm.output)
                 crash, bt = ("", "")
@@ -549,8 +579,21 @@ class Pipeline:
 
         rec.status = "failed"
 
+    def _end_iter_span(self) -> None:
+        st = getattr(self, "_iter_span_stack", None)
+        if st is not None:
+            self._iter_span_stack = None
+            st.close()
+
     def _finish_iter(self, it: IterationRecord, t0: float) -> None:
         it.seconds = time.monotonic() - t0
+        if getattr(self, "_iter_span_stack", None) is not None:
+            telemetry.set_attrs(self._iter_span, **{
+                "vdevgen.reached": Stage(it.reached).name, "vdevgen.failed": Stage(it.failed).name if it.failed else None,
+                "vdevgen.summary": it.summary, "vdevgen.code_extracted": it.code_extracted,
+                "vdevgen.build_ok": it.build_ok, "vdevgen.coverage": it.coverage,
+                "vdevgen.input_tokens": it.input_tokens, "vdevgen.output_tokens": it.output_tokens,
+                "vdevgen.llm_seconds": it.llm_seconds, "vdevgen.seconds": round(it.seconds, 1)})
         self._save()
         self.on_event("iteration_done", {"n": it.n, "reached": it.reached, "summary": it.summary})
 
