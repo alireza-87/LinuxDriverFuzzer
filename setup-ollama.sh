@@ -8,8 +8,14 @@
 #
 # Usage:  sudo -v && bash setup-ollama.sh
 # Options (environment variables):
-#   NUM_GPU=66        layers on the GPU; 66 is for a 24 GB card (RTX 4090/3090). Smaller card: lower it,
+#   NUM_GPU=66        layers on the GPU(s); 66 = all of them (needs >= 24 GB VRAM in total). Smaller: lower it,
 #                     or NUM_GPU=auto to let Ollama decide (then no -gpu model is made)
+#   KV_CACHE_TYPE=    q8_0 | f16. Default is picked from the GPUs: 1x24 GB -> q8_0, >= 40 GB total -> f16
+#   SPREAD=           1 = split the model evenly over all GPUs (OLLAMA_SCHED_SPREAD). Default: 1 with 2+ GPUs
+#
+# GPU profiles (auto-detected from nvidia-smi):
+#   1 x 24 GB (4090)       q8_0 KV cache, model + 98k context squeezed on the one card
+#   2 x 24 GB (2x 3090)    f16 KV cache (better quality), model spread over both cards, plenty of headroom
 #   LISTEN=0.0.0.0    0.0.0.0 = whole network; 127.0.0.1 = this machine only
 #   SKIP_TEST=1       don't load the model once at the end to check it runs fully on the GPU
 set -euo pipefail
@@ -20,7 +26,8 @@ GPU_MODEL=qwen3.8:27b-gpu
 NUM_GPU=${NUM_GPU:-66}
 LISTEN=${LISTEN:-0.0.0.0}
 CONTEXT_LENGTH=81920
-KV_CACHE_TYPE=q8_0
+KV_CACHE_TYPE=${KV_CACHE_TYPE:-}
+SPREAD=${SPREAD:-}
 TEST_NUM_CTX=98304          # what vdevgen asks for per request
 
 say()  { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
@@ -34,16 +41,21 @@ SUDO=; [ "$(id -u)" = 0 ] || SUDO=sudo
 
 # ---------------------------------------------------------------- GPU
 if command -v nvidia-smi >/dev/null; then
-    gpu=$(nvidia-smi --query-gpu=name,memory.total --format=csv,noheader | head -1)
-    say "GPU: $gpu"
-    mib=$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits | head -1 | tr -dc 0-9)
+    nvidia-smi --query-gpu=name,memory.total --format=csv,noheader | sed 's/^/    GPU: /'
+    ngpu=$(nvidia-smi --query-gpu=name --format=csv,noheader | wc -l)
+    mib=$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits | tr -dc '0-9\n' | awk '{s+=$1} END{print s+0}')
+    say "$ngpu GPU(s), $mib MiB VRAM in total"
     if [ "$NUM_GPU" != auto ] && [ "${mib:-0}" -lt 23000 ]; then
         warn "less than 24 GB VRAM: num_gpu $NUM_GPU will not fit. Re-run with a lower NUM_GPU or NUM_GPU=auto."
         exit 1
     fi
 else
     warn "nvidia-smi not found: install the NVIDIA driver first, or Ollama runs on the CPU (very slow)"
+    ngpu=0; mib=0
 fi
+# pick the profile from what was found, unless the user set it
+[ -n "$KV_CACHE_TYPE" ] || { [ "$mib" -ge 40000 ] && KV_CACHE_TYPE=f16 || KV_CACHE_TYPE=q8_0; }
+[ -n "$SPREAD" ] || { [ "$ngpu" -ge 2 ] && SPREAD=1 || SPREAD=0; }
 
 # ---------------------------------------------------------------- Ollama
 have=$(ollama --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | tail -1 || true)
@@ -55,13 +67,15 @@ else
 fi
 
 # ---------------------------------------------------------------- service settings
-say "service settings: context $CONTEXT_LENGTH, KV cache $KV_CACHE_TYPE, listening on $LISTEN:11434"
+say "service settings: context $CONTEXT_LENGTH, KV cache $KV_CACHE_TYPE, spread over GPUs: $SPREAD, listening on $LISTEN:11434"
 $SUDO mkdir -p /etc/systemd/system/ollama.service.d
 $SUDO tee /etc/systemd/system/ollama.service.d/vdevgen.conf >/dev/null <<EOF
 [Service]
 Environment="OLLAMA_CONTEXT_LENGTH=$CONTEXT_LENGTH"
 Environment="OLLAMA_KV_CACHE_TYPE=$KV_CACHE_TYPE"
 Environment="OLLAMA_HOST=$LISTEN:11434"
+Environment="OLLAMA_FLASH_ATTENTION=1"
+$( [ "$SPREAD" = 1 ] && echo 'Environment="OLLAMA_SCHED_SPREAD=1"' )
 EOF
 $SUDO systemctl daemon-reload
 $SUDO systemctl enable ollama >/dev/null 2>&1 || true
@@ -90,6 +104,7 @@ if [ "${SKIP_TEST:-0}" != 1 ]; then
     curl -fs http://127.0.0.1:11434/api/generate -d "{\"model\":\"$MODEL\",\"prompt\":\"Say OK.\",\"stream\":false,\"think\":false,\"options\":{\"num_ctx\":$TEST_NUM_CTX,\"num_predict\":8}}" \
         | grep -o '"response":"[^"]*"' || die "test generation failed: journalctl -u ollama"
     ollama ps
+    command -v nvidia-smi >/dev/null && nvidia-smi --query-gpu=memory.used --format=csv,noheader | sed "s/^/    VRAM used: /"
     ollama ps | grep -q "100% GPU" || warn "not 100% on the GPU: lower NUM_GPU, or the context does not fit"
 fi
 
