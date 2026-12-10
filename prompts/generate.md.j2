@@ -38,6 +38,18 @@ the data the driver consumes separate from the protocol state, as described belo
   the driver's RX buffers/descriptors and raises its RX interrupt; a sensor updates its sample
   registers; an input device reports events; a serial device has RX bytes. Handle what the
   driver sends to it (TX) sensibly: consume it, complete descriptors, raise TX-done interrupts.
+{% if "comedi" in facts.subsystems %}- **Data acquisition board (comedi)**: the test reads the board the way comedi programs do,
+  with the `COMEDI_INSN` ioctl and no asynchronous command: `INSN_BITS` on every digital input /
+  DIO subdevice (the driver's `insn_bits`), `INSN_READ` on analog input, counter and memory
+  subdevices (`insn_read`, channels 0-3, one sample each). These run the driver's register reads
+  synchronously: return the input values (input bits, conversion results, counts) through
+  `VDEV_FUZZ_DATA`, and make the ready / end-of-conversion bits the driver polls
+  (`comedi_timeout()`) read as set once the driver starts a conversion. Interrupts and DMA serve
+  only asynchronous commands, which the test does not start.
+{% endif %}{% if "tty" in facts.subsystems and bus.name != "usb" %}- **Serial port**: the test opens the driver's tty (`/dev/ttyS*`) in raw mode, writes a line
+  and reads for about a second: bytes in the receive register / FIFO (receive-ready status set,
+  receive interrupt raised while the driver enables it) must reach user space.
+{% endif %}
 
 # Fuzz-source API (mandatory)
 

@@ -39,6 +39,10 @@ temperature = 0.2
 num_predict = 40960
 think = true
 timeout_s = 3600
+# the model may end its output by itself in the middle (mid-sentence, mid-code); resume it from
+# there instead of losing the answer (at most max_resumes times per answer)
+resume = true
+max_resumes = 3
 
 [telemetry]
 # OpenTelemetry traces through OpenLIT (https://github.com/openlit/openlit): start its

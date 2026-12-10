@@ -23,7 +23,10 @@
 #   KV_CACHE_TYPE=    q8_0 | f16. Default is picked from the GPUs: 1x24 GB -> q8_0, >= 40 GB total -> f16
 #                     (q8_0 = the same as the 4090 machine: use it to compare benchmarks between machines)
 #   SPREAD=           1 = split the model evenly over all GPUs (OLLAMA_SCHED_SPREAD). Default: 1 with 2+ GPUs
-#   GPU_MODEL=        name of the model to create (default qwen3.8:27b-gpu)
+#   QUANT=q4          q4: qwen3.8:27b-mtp-q4_K_M (17 GB) as qwen3.8:27b-gpu, the 4090 setup (default)
+#                     q8: qwen3.8:27b-mtp-q8_0 (30 GB) as qwen3.8:27b-q8-gpu, closer to the full model but
+#                         slower; needs ~40 GB VRAM in total (2x RTX 3090, or one 48 GB card)
+#   GPU_MODEL=        name of the model to create (default qwen3.8:27b-gpu, with QUANT=q8 qwen3.8:27b-q8-gpu)
 #   LISTEN=0.0.0.0    0.0.0.0 = whole network; 127.0.0.1 = this machine only
 #   SKIP_TEST=1       don't load the model once at the end to check it runs fully on the GPU
 #   ASSUME_YES=1      answer yes to the questions (restart with models loaded, test load)
@@ -35,8 +38,14 @@ set -euo pipefail
 
 OLLAMA_VERSION=${OLLAMA_VERSION:-0.32.14}
 MIN_OLLAMA=0.32.12                  # the oldest Ollama that runs the qwen3.8 model
-BASE_MODEL=qwen3.8:27b-mtp-q4_K_M
-GPU_MODEL=${GPU_MODEL:-qwen3.8:27b-gpu}
+QUANT=${QUANT:-q4}
+case "$QUANT" in   # MIN_VRAM_MIB: model + 98k context + working memory, in MiB over all GPUs
+    q4) BASE_MODEL=qwen3.8:27b-mtp-q4_K_M; MODEL_SIZE="17 GB"; MIN_VRAM_MIB=23000
+        GPU_MODEL=${GPU_MODEL:-qwen3.8:27b-gpu} ;;
+    q8) BASE_MODEL=qwen3.8:27b-mtp-q8_0;   MODEL_SIZE="30 GB"; MIN_VRAM_MIB=40000
+        GPU_MODEL=${GPU_MODEL:-qwen3.8:27b-q8-gpu} ;;
+    *)  printf 'QUANT must be q4 or q8 (got %s)\n' "$QUANT" >&2; exit 1 ;;
+esac
 NUM_GPU=${NUM_GPU:-66}
 LISTEN=${LISTEN:-0.0.0.0}
 CONTEXT_LENGTH=81920
@@ -71,8 +80,9 @@ if command -v nvidia-smi >/dev/null; then
     ngpu=$(nvidia-smi --query-gpu=name --format=csv,noheader | wc -l)
     mib=$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits | tr -dc '0-9\n' | awk '{s+=$1} END{print s+0}')
     say "$ngpu GPU(s), $mib MiB VRAM in total"
-    if [ "$NUM_GPU" != auto ] && [ "${mib:-0}" -lt 23000 ]; then
-        die "less than 24 GB VRAM: num_gpu $NUM_GPU will not fit. Re-run with a lower NUM_GPU or NUM_GPU=auto."
+    if [ "$NUM_GPU" != auto ] && [ "${mib:-0}" -lt "$MIN_VRAM_MIB" ]; then
+        die "$mib MiB VRAM in total: $BASE_MODEL ($MODEL_SIZE) needs about $MIN_VRAM_MIB MiB with all layers on the GPU. Nothing was changed.
+   Use QUANT=q4 (if this was q8), a lower NUM_GPU, or NUM_GPU=auto."
     fi
 else
     warn "nvidia-smi not found: install the NVIDIA driver first, or Ollama runs on the CPU (very slow)"
@@ -160,7 +170,7 @@ fi
 say "Ollama $(curl -fs "$API/api/version" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+') running"
 
 # ---------------------------------------------------------------- model (never overwritten)
-say "pulling $BASE_MODEL (~17 GB; nothing is downloaded if it is already here)"
+say "pulling $BASE_MODEL (~$MODEL_SIZE; nothing is downloaded if it is already here)"
 ollama pull "$BASE_MODEL"
 MODEL=$BASE_MODEL
 if [ "$NUM_GPU" != auto ]; then

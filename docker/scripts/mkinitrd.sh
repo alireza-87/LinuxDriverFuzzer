@@ -39,6 +39,9 @@ if grep -q '^CONFIG_ARM64=y' "$kout/.config"; then cc=aarch64-linux-gnu-gcc; els
 mkdir -p "$stage/bin"
 $cc -static -nostdlib -ffreestanding -fno-builtin -fno-stack-protector -fno-pie -no-pie -O2 \
     -o "$stage/bin/vdevgen-rtcalarm" "$agent/rtcalarm.c" || die "vdevgen-rtcalarm did not build"
+# reads a comedi board's inputs with the COMEDI_INSN ioctl (the agent's comedi case)
+$cc -static -nostdlib -ffreestanding -fno-builtin -fno-stack-protector -fno-pie -no-pie -O2 \
+    -o "$stage/bin/vdevgen-comedi" "$agent/comedi.c" || die "vdevgen-comedi did not build"
 if [[ -n "$nrs" ]]; then
     grep -q '^CONFIG_SECCOMP_FILTER=y' "$kout/.config" || die "ENOSYS needs CONFIG_SECCOMP_FILTER=y in the kernel"
     mkdir -p "$stage/bin" "$stage/sbin" "$stage/etc"

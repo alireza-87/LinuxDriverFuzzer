@@ -22,7 +22,7 @@ SCAN_ROOTS = ("drivers", "sound")
 _OBJ = re.compile(r"^\s*obj-\$\(CONFIG_(\w+)\)\s*[:+]?=\s*(.+)$", re.M)
 _COMP = re.compile(r"^\s*([\w-]+)-(?:objs|y)\s*[:+]?=\s*(.+)$", re.M)
 _COMP_COND = re.compile(r"^\s*([\w-]+)-\$\(CONFIG_\w+\)\s*[:+]?=\s*(.+)$", re.M)
-INDEX_VERSION = 2          # bump when the stored fields change
+INDEX_VERSION = 3          # bump when the stored fields change
 
 # classes for filtering only (the S5/S6 checks use analysis.facts.SUBSYSTEM_PATTERNS)
 _EXTRA_CLASSES = {

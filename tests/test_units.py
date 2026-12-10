@@ -671,3 +671,326 @@ def test_agent_reads_ttys_raw_on_one_open():
     assert "stty raw -echo clocal min 0 time 10" in case and '<> "/dev/$devname"' in case
     code = "\n".join(l.split("#")[0] for l in case.splitlines())
     assert "timeout" not in code              # a `timeout` command is skipped in fuzz mode
+
+
+def test_comedi_and_8250_drivers_have_their_interfaces():
+    """comedi boards expose /dev/comediN, 8250 glue drivers a ttyS: both are known interfaces
+    with a data check, and comedi's digital I/O callback counts as data path"""
+    import re
+    from pathlib import Path
+    from types import SimpleNamespace
+    import jinja2
+    from vdevgen.analysis.facts import DATA_PATH_NAME, DriverFacts, SUBSYSTEM_PATTERNS
+    from vdevgen.pipeline.stages import IFACE_CLASSES, s6_measurable
+    comedi = """
+static struct comedi_driver apci1032_driver = { .driver_name = "addi_apci_1032", .auto_attach = apci1032_auto_attach };
+static int apci1032_pci_probe(struct pci_dev *dev, const struct pci_device_id *id)
+{ return comedi_pci_auto_config(dev, &apci1032_driver, id->driver_data); }
+module_comedi_pci_driver(apci1032_driver, apci1032_pci_driver);
+"""
+    assert re.search(SUBSYSTEM_PATTERNS["comedi"], comedi)
+    assert re.search(SUBSYSTEM_PATTERNS["comedi"], "module_comedi_usb_driver(usbdux_driver, usbdux_usb_driver);")
+    assert not re.search(SUBSYSTEM_PATTERNS["comedi"], "ret = register_netdev(dev);")
+    assert re.search(SUBSYSTEM_PATTERNS["tty"], "priv->line[i] = serial8250_register_8250_port(&uart);")
+    assert IFACE_CLASSES["comedi"] == {"comedi"}
+    assert s6_measurable(DriverFacts.model_construct(subsystems=["comedi"]))
+    assert DATA_PATH_NAME.search("apci1032_di_insn_bits") and DATA_PATH_NAME.search("x_ai_insn_read")
+    # the prompt says how the board / port is read
+    env = jinja2.Environment(loader=jinja2.FileSystemLoader(Path(__file__).parents[1] / "prompts"))
+    src = (Path(__file__).parents[1] / "prompts/generate.md.j2").read_text()
+    head = src[:src.index("# Fuzz-source API")]
+    render = lambda subs, bus: env.from_string(head).render(
+        facts=SimpleNamespace(subsystems=subs, module="m"), bus=SimpleNamespace(name=bus, title=bus,
+        qemu_parent_type=lambda: "TYPE_PCI_DEVICE"))
+    assert "COMEDI_INSN" in render(["comedi"], "pci") and "COMEDI_INSN" not in render(["net"], "pci")
+    assert "/dev/ttyS*" in render(["tty"], "pci") and "/dev/ttyS*" not in render(["tty"], "usb")
+
+
+def test_comedi_reads_through_report():
+    rep = report.parse("VDEVGEN:READ subsystem=comedi dev=/dev/comedi0 bytes=8 results=0:di:ok,1:ai:1/4:err-110\n")
+    assert rep.data_observed() and rep.reads[0]["results"] == "0:di:ok,1:ai:1/4:err-110"
+    assert not report.parse("VDEVGEN:READ subsystem=comedi dev=/dev/comedi0 bytes=0 results=0:ai:0/4:err-110\n").data_observed()
+
+
+def test_agent_finds_deep_interfaces_and_reads_comedi_without_timeout():
+    import re
+    from pathlib import Path
+    t = (Path(__file__).parents[1] / "rootfs/agent/init").read_text()
+    # ttyS under <port ctrl>/<port>/tty is 5 levels below the PCI device, a disk under ata/host/target 7
+    depth = int(re.search(r'find "\$p" -mindepth 2 -maxdepth (\d+) -name subsystem', t).group(1))
+    assert depth >= 7
+    case = t[t.index("        comedi)"):]
+    case = case[:case.index(";;\n        scsi_generic")]
+    code = "\n".join(l.split("#")[0] for l in case.splitlines())
+    assert "vdevgen-comedi" in code and "*_subd*) return" in code
+    assert "timeout" not in code              # a `timeout` command is skipped in fuzz mode
+    mk = (Path(__file__).parents[1] / "docker/scripts/mkinitrd.sh").read_text()
+    assert '"$agent/comedi.c"' in mk
+
+
+def test_comedi_helper_builds_freestanding(tmp_path):
+    import shutil
+    import pytest
+    import subprocess
+    from pathlib import Path
+    if not shutil.which("gcc"):
+        pytest.skip("no gcc")
+    src = Path(__file__).parents[1] / "rootfs/agent/comedi.c"
+    r = subprocess.run(["gcc", "-static", "-nostdlib", "-ffreestanding", "-fno-builtin", "-fno-stack-protector",
+                        "-fno-pie", "-no-pie", "-O2", "-Wall", "-Werror", "-o", str(tmp_path / "c"), str(src)],
+                       capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    # no comedi device here: one READ line with the open error, exit 1
+    out = subprocess.run([str(tmp_path / "c"), str(tmp_path / "nodev")], capture_output=True, text=True)
+    assert out.returncode == 1 and out.stdout.startswith(f"READ subsystem=comedi dev={tmp_path}/nodev bytes=0 results=open:err-2")
+
+
+def test_comedi_data_path_and_output_only_boards():
+    """a comedi board's data path is its insn callbacks (its interrupt serves asynchronous
+    commands only); a board with outputs only has no data to check: target S5"""
+    from vdevgen.analysis.facts import COMEDI_INPUTS, COMEDI_OUTPUTS, DriverFacts, FunctionInfo
+    from vdevgen.pipeline.stages import IFACE_CLASSES, s6_measurable
+    fns = [FunctionInfo(name=n, file="x.c", line=1, roles=r) for n, r in
+           [("b_interrupt", ["irq", "data"]), ("b_di_insn_bits", ["data"]), ("b_ai_insn_read", ["data"]),
+            ("b_pci_probe", ["probe"])]]
+    board = DriverFacts.model_construct(subsystems=["comedi"], functions=fns, irq_handlers=["b_interrupt"])
+    assert board.data_path_functions() == ["b_di_insn_bits", "b_ai_insn_read"]
+    assert board.exercised_irq_handlers() == []
+    nic = DriverFacts.model_construct(subsystems=["net"], functions=fns, irq_handlers=["b_interrupt"])
+    assert "b_interrupt" in nic.data_path_functions() and nic.exercised_irq_handlers() == ["b_interrupt"]
+    ao_only = "s->type = COMEDI_SUBD_AO;\ns->insn_write = dac02_ao_insn_write;"
+    assert COMEDI_OUTPUTS.search(ao_only) and not COMEDI_INPUTS.search(ao_only)
+    assert COMEDI_INPUTS.search("s->type = COMEDI_SUBD_DI;")
+    assert COMEDI_INPUTS.search("ret = subdev_8255_io_init(dev, s, 0x00);")   # a DIO subdevice
+    assert IFACE_CLASSES["comedi-output"] == {"comedi"}
+    assert not s6_measurable(DriverFacts.model_construct(subsystems=["comedi-output"]))
+
+
+def test_selftest_matches_pci_ids_like_the_kernel():
+    """QEMU's devices are matched against the driver's ID entries: device IDs score above
+    class matches; QEMU reports no programming-interface byte, so a class mask ignores it"""
+    from vdevgen.pipeline.selftest import pci_score
+    e1000 = {"vendor": 0x8086, "device": 0x100e, "subvendor": 0x1af4, "subdevice": 0x1100, "class": 0x0200}
+    assert pci_score({"vendor": "0x8086", "device": "0x100e"}, e1000) == 2
+    assert pci_score({"vendor": "0x8086", "device": "0x100f"}, e1000) == 0
+    assert pci_score({"vendor": "0x8086", "device": "0x100e", "subvendor": "0x1234"}, e1000) == 0
+    assert pci_score({"class": "0x020000", "class_mask": "0xffff00"}, e1000) == 1
+    assert pci_score({"class": "0x020000", "class_mask": "~0"}, e1000) == 1
+    assert pci_score({"class": "0x030000", "class_mask": "0xff0000"}, e1000) == 0
+    assert pci_score({"vendor": "PCI_VENDOR_ID_SOMETHING", "device": "0x100e"}, e1000) == 0  # unresolved
+    assert pci_score({}, e1000) == 0                                   # nothing to compare: no match
+    assert pci_score({"vendor": "0x8086"}, e1000) == 0                # a vendor alone says little
+    virtio = {"vendor": 0x1af4, "device": 0x1000, "class": 0x0200}
+    assert pci_score({"vendor": "0x1af4"}, virtio) == 1               # ... unless it is QEMU's own
+    assert pci_score({"vendor": "0x8086", "device": "0x100e"}, None) == 0
+
+
+def test_selftest_gives_each_device_its_other_end(tmp_path, monkeypatch):
+    """a network device gets a network whose host answers the agent's ping, a serial port a line
+    that sends text, a storage controller a disk on its bus, a sound card a codec"""
+    from pathlib import Path
+    from vdevgen.pipeline import selftest
+    monkeypatch.setattr(selftest, "paths", lambda: type("P", (), {"to_container": staticmethod(str)})())
+    pre, opts, behind = selftest.attach("e1000", {"props": ["mac", "netdev"]}, tmp_path)
+    assert "net=10.99.0.0/24,host=10.99.0.2" in pre[pre.index("-netdev") + 1] and "netdev=stnet" in opts
+    init = (Path(__file__).parent.parent / "rootfs" / "agent" / "init").read_text()
+    assert "ip addr add 10.99.0.1/24" in init and "10.99.0.2" in init      # what the agent pings
+    pre, opts, behind = selftest.attach("pci-serial", {"props": ["chardev"]}, tmp_path)
+    assert "chardev=stchr" in opts and (tmp_path / "serial-in.txt").stat().st_size > 4096
+    pre, opts, behind = selftest.attach("ich9-ahci", {"props": [], "buses": [
+        {"name": "dut.1", "type": "IDE"}, {"name": "dut.0", "type": "IDE"}]}, tmp_path)
+    assert behind == ["-device", "ide-hd,drive=stdisk,bus=dut.0"] and "-drive" in pre
+    assert (tmp_path / "disk.img").stat().st_size == 4 << 20
+    pre, opts, behind = selftest.attach("intel-hda", {"props": [], "buses": [{"name": "dut.0", "type": "HDA"}]},
+                                        tmp_path)
+    assert behind[1].startswith("hda-duplex,bus=dut.0") and "none,id=stsnd" in pre
+    pre, opts, behind = selftest.attach("nvme", {"props": ["drive", "serial"], "needs": ["serial=vdevgen1"]},
+                                        tmp_path)
+    assert {"drive=stdisk", "serial=vdevgen1", "id=dut"} <= set(opts) and not behind
+
+
+def test_selftest_reads_the_index_match_and_sorts_results():
+    from vdevgen.pipeline.selftest import Result, _catalog_fields, _catalog_file, category, report
+    r = "hw/net/e1000.c (vendor=0x8086, device=0x100c)"
+    assert _catalog_file(r) == "hw/net/e1000.c"
+    assert _catalog_fields(r) == {"vendor": "0x8086", "device": "0x100c"}
+    assert _catalog_fields("include/hw/sensor/tmp105.h (tmp105)") == {"name": "tmp105"}
+    assert _catalog_fields("QEMU's own PCI vendor 0x1af4: virtio / Red Hat")["vendor"] == "0x1af4"
+    res = [Result(module="a", status="pass"), Result(module="b", status="fail", failed="S6_DATA"),
+           Result(module="c", status="fail", failed="S4_PROBE"), Result(module="d", status="skipped"),
+           Result(module="e", status="fail", failed="crash"),
+           Result(module="f", status="fail", failed="S3_ENUM", bound=True)]   # bound, yet "not enumerated"
+    assert [category(x) for x in res] == ["pass", "check", "driver", "skipped", "driver", "check"]
+    md = report(res, [], "one", "x86_64")
+    assert md.index("## Check vdevgen first") < md.index("| b |") < md.index("## The driver did not") < md.index("| c |")
+
+
+def test_selftest_scripts_and_wiring():
+    """the probe and the VM wrapper run in the builder container; the TUI and CLI offer the self-test"""
+    import ast
+    from pathlib import Path
+    root = Path(__file__).parent.parent
+    for f in ("qemu-probe.py", "selftest-vm.py"):
+        ast.parse((root / "docker" / "scripts" / f).read_text())
+    vm = (root / "docker" / "scripts" / "selftest-vm.py").read_text()
+    assert "input-send-event" in vm and '"key"' in vm and '"rel"' in vm and '"abs"' in vm
+    tui = (root / "src" / "vdevgen" / "tui" / "app.py").read_text()
+    assert 'id="k_selftest"' in tui and 'id="tab_selftest"' in tui and "selftest_worker" in tui
+    from typer.testing import CliRunner
+    from vdevgen.cli import app
+    assert "selftest" in CliRunner().invoke(app, ["--help"]).output
+
+
+def test_agent_binds_drivers_whose_names_hold_spaces(tmp_path):
+    """a driver may register under a name with spaces ("i6300ESB timer", "CM109 USB driver"):
+    the agent must still find what it bound (the self-test found it reported NOBIND)"""
+    import subprocess
+    from pathlib import Path
+    init = (Path(__file__).parent.parent / "rootfs" / "agent" / "init").read_text()
+    loop = init[init.index("BOUND=\n"):init.index('[ -z "$BOUND" ] && r "NOBIND"')]
+    drv = tmp_path / "sys" / "bus" / "pci" / "drivers" / "i6300ESB timer"
+    dev = tmp_path / "devices" / "0000:00:01.0"
+    drv.mkdir(parents=True)
+    dev.mkdir(parents=True)
+    (drv / "0000:00:01.0").symlink_to(dev)
+    script = (f'r() {{ echo "VDEVGEN:$*"; }}\nour_drivers() {{ echo "{drv}"; }}\n'
+              'bound_devs() { for l in "$1"/*; do [ -L "$l" ] && basename "$l"; done; }\n'
+              + loop.replace("/tmp/our_drivers", str(tmp_path / "our_drivers")) + 'echo "ALL=$BOUND"\n')
+    out = subprocess.run(["sh", "-c", script], capture_output=True, text=True).stdout
+    assert "VDEVGEN:DRIVER bus=" in out and "name=i6300ESB_timer" in out
+    assert f"ALL= {dev}" in out
+
+
+def _fake_ollama(rounds):
+    """an Ollama client whose chat() streams the given rounds: (thinking, content, done_reason, tokens)"""
+    from types import SimpleNamespace as NS
+    calls = []
+
+    class Client:
+        def chat(self, **kw):
+            calls.append(kw)
+            th, co, reason, n = rounds[len(calls) - 1]
+            chunks = [NS(message=NS(thinking=t, content=""), done=False) for t in th]
+            chunks += [NS(message=NS(thinking="", content=c), done=False) for c in co]
+            chunks.append(NS(message=NS(thinking="", content=""), done=True, done_reason=reason, eval_count=n,
+                             prompt_eval_count=30000 + 100 * len(calls), eval_duration=10**9,
+                             prompt_eval_duration=10**9))
+            return iter(chunks)
+    return Client(), calls
+
+
+def test_ollama_resumes_an_answer_the_model_stopped_in_the_middle():
+    """the model may stop by itself mid-thought or mid-code ("stop", far from any limit): the output
+    so far goes back as the assistant message and generation goes on from there"""
+    from vdevgen.llm.base import LLMRequest
+    from vdevgen.llm.ollama_backend import OllamaBackend, cut_off
+    assert cut_off("", "I need to emulate the", "stop") == "thinking"
+    assert cut_off("Here:\n```c\nstatic void f(", "x", "stop") == "answer"
+    assert cut_off("```c\nint x;\n```\n", "x", "stop") == ""
+    assert cut_off("", "x", "length") == ""                 # a limit, not a glitch
+    opts = {"num_ctx": 98304, "num_predict": 40960, "think": True}
+
+    # cut while thinking: the answer is written with thinking off, from that reasoning
+    b = OllamaBackend()
+    b.client, calls = _fake_ollama([(["The driver polls ", "the ready bi"], [], "stop", 12000),
+                                    ([], ["```c\nint dev;\n", "```\n"], "stop", 3000)])
+    r = b.generate(LLMRequest(system="sys", prompt="p", model="m", options=dict(opts)))
+    assert len(calls) == 2 and calls[1]["think"] is False
+    assert calls[1]["messages"][-1] == {"role": "assistant", "thinking": "The driver polls the ready bi",
+                                        "content": ""}
+    assert calls[1]["options"]["num_predict"] == 40960 - 12000 and "resume" not in calls[1]["options"]
+    assert r.text == "```c\nint dev;\n```\n" and r.output_tokens == 15000 and r.input_tokens == 30100
+    assert r.meta["resumes"] == [{"where": "thinking", "after_tokens": 12000, "retries": 0}]
+    assert any("resumed" in w for w in r.warnings) and not any("empty answer" in w for w in r.warnings)
+
+    # cut inside the code: the code continues, thinking as asked
+    b.client, calls = _fake_ollama([(["plan"], ["```c\nstatic void f(void) {\n    s"], "stop", 9000),
+                                    ([], ["->x = 1;\n}\n```\n"], "stop", 500)])
+    r = b.generate(LLMRequest(system="sys", prompt="p", model="m", options=dict(opts)))
+    assert calls[1]["think"] is True and calls[1]["messages"][-1]["content"].endswith("    s")
+    assert r.text.endswith("    s->x = 1;\n}\n```\n")
+
+    # switched off (the TUI's "Resume cut-off"): the old behaviour
+    b.client, calls = _fake_ollama([(["The driver polls"], [], "stop", 12000)])
+    r = b.generate(LLMRequest(system="sys", prompt="p", model="m", options={**opts, "resume": False}))
+    assert len(calls) == 1 and r.text == "" and any("empty answer" in w for w in r.warnings)
+
+    # at most max_resumes times; never past num_predict
+    b.client, calls = _fake_ollama([(["a"], [], "stop", 1000)] * 10)
+    r = b.generate(LLMRequest(system="sys", prompt="p", model="m", options=dict(opts)))
+    assert len(calls) == 4 and len(r.meta["resumes"]) == 3
+    b.client, calls = _fake_ollama([(["a"], [], "stop", 40500)])
+    r = b.generate(LLMRequest(system="sys", prompt="p", model="m", options=dict(opts)))
+    assert len(calls) == 1 and any("no room left" in w for w in r.warnings)
+
+
+def test_ollama_resume_retries_a_spot_where_the_model_stops_again():
+    """at a cut the model often stops again at once: retried (cheap, cached), alternately from the
+    spot and from the start of its line, without using up a resume; complete code lacking only
+    its closing fence is no cut"""
+    from vdevgen.llm.base import LLMRequest
+    from vdevgen.llm.ollama_backend import QUICK_TRIES, OllamaBackend, cut_off
+    opts = {"num_ctx": 98304, "num_predict": 40960, "think": True}
+    cut = "```c\nstatic int a;\n\nstatic void vdevgen3"
+    b = OllamaBackend()
+    b.client, calls = _fake_ollama([(["plan"], [cut], "stop", 9000),
+                                    ([], [], "stop", 1),                       # stops again at once
+                                    ([], ["\n\nstatic void vdevgen3w_reset(void) {}\n```\n"], "stop", 40)])
+    r = b.generate(LLMRequest(system="sys", prompt="p", model="m", options=dict(opts)))
+    assert len(calls) == 3 and calls[1]["messages"][-1]["content"] == cut
+    assert calls[2]["messages"][-1]["content"] == "```c\nstatic int a;"      # the line start, as Ollama sees it
+    assert r.text == "```c\nstatic int a;\n\nstatic void vdevgen3w_reset(void) {}\n```\n"
+    assert r.meta["resumes"] == [{"where": "answer", "after_tokens": 9000, "retries": 1}]
+
+    # never gets past: the output is kept as it was, and said so
+    b.client, calls = _fake_ollama([(["plan"], [cut], "stop", 9000)] + [([], [], "stop", 1)] * QUICK_TRIES)
+    r = b.generate(LLMRequest(system="sys", prompt="p", model="m", options=dict(opts)))
+    assert len(calls) == 1 + QUICK_TRIES and r.text == cut
+    assert any("again at the same spot" in w for w in r.warnings)
+
+    # whole code, only the closing fence missing: no resume
+    whole = "```c\nint f(void)\n{\n    return g(\"}\");  /* { */\n}\n\nDEFINE_TYPES(t)"
+    assert cut_off(whole, "x", "stop") == ""
+    assert cut_off("```c\n#define OP_GET_PARAM", "x", "stop") == "answer"
+    assert cut_off("```c\n/*\n * vdevgen_3w_9xxx.c - QEMU em", "x", "stop") == "answer"
+    b.client, calls = _fake_ollama([(["plan"], [whole], "stop", 9000)])
+    r = b.generate(LLMRequest(system="sys", prompt="p", model="m", options=dict(opts)))
+    assert len(calls) == 1 and not r.meta["resumes"]
+
+
+def test_bench_report_counts_mid_output_stops():
+    from datetime import datetime
+    from vdevgen.bench.report import render
+    from vdevgen.bench.suite import BenchDriver, BenchResult, BenchSpec
+    from vdevgen.pipeline.models import DriverSpec
+    spec = BenchSpec(name="t", created=datetime.now(), source="kernel", backend="ollama", model="m",
+                     drivers=[BenchDriver(key="drivers/x/a", label="a", spec=DriverSpec(kind="intree", module="a"))])
+    r = BenchResult(key="drivers/x/a", label="a", outcome="working", iterations=2, seconds=10,
+                    llm_cut_offs=3, llm_resumed=2)
+    md = render(spec, {r.key: r})
+    assert "| LLM stopped by itself mid-output | 3 times: 2 resumed, 1 lost |" in md
+    header = next(l for l in md.splitlines() if l.startswith("| # | Driver"))
+    row = next(l for l in md.splitlines() if l.startswith("| 1 | a |"))
+    assert row.split(" | ")[header.split(" | ").index("LLM cut-offs")] == "3 (1 lost)"
+    assert header.count("|") == row.count("|") == next(l for l in md.splitlines() if l.startswith("|---:|---|---|---|")).count("|")
+    clean = r.model_copy(update={"llm_cut_offs": 0, "llm_resumed": 0})
+    md = render(spec, {r.key: clean})
+    assert "mid-output" not in md
+    row = next(l for l in md.splitlines() if l.startswith("| 1 | a |"))
+    assert row.split(" | ")[header.split(" | ").index("LLM cut-offs")] == ""
+    pending = render(spec, {})
+    assert next(l for l in pending.splitlines() if l.startswith("| 1 | a |")).count("|") == header.count("|")
+    # the CSV has them per driver too
+    import csv, io, tempfile
+    from pathlib import Path
+    from vdevgen.bench.report import write_csv
+    with tempfile.TemporaryDirectory() as t:
+        write_csv(spec, {r.key: r.model_copy(update={"llm_resumed": 3})}, Path(t) / "r.csv")
+        rows = list(csv.DictReader(io.StringIO((Path(t) / "r.csv").read_text())))
+    assert rows[0]["llm_cut_offs"] == "3" and rows[0]["llm_resumed"] == "3"
+
+
+def test_tui_offers_the_resume_switch():
+    from pathlib import Path
+    tui = (Path(__file__).parent.parent / "src" / "vdevgen" / "tui" / "app.py").read_text()
+    assert 'id="resume"' in tui and '"resume": self.query_one("#resume", Switch).value' in tui

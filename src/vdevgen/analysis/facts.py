@@ -21,9 +21,12 @@ SUBSYSTEM_PATTERNS: dict[str, str] = {
     "block": r"\b(add_disk|device_add_disk|blk_mq_alloc_disk|register_blkdev)\s*\(",
     "misc": r"\b(misc_register)\s*\(",
     "char": r"\b(cdev_add|register_chrdev|__register_chrdev|alloc_chrdev_region)\s*\(",
-    # usb-serial chip drivers get their tty (/dev/ttyUSBn) from the usbserial core
+    # usb-serial chip drivers get their tty (/dev/ttyUSBn) from the usbserial core, 8250
+    # glue drivers (PCI/platform UARTs) theirs (/dev/ttySn) from the 8250 core
     "tty": r"\b(uart_add_one_port|tty_port_register_device|tty_register_driver|module_usb_serial_driver|"
-           r"usb_serial_register_drivers)\s*\(",
+           r"usb_serial_register_drivers|serial8250_register_8250_port)\s*\(",
+    # data acquisition boards (PCI, USB, PCMCIA, ISA): /dev/comediN
+    "comedi": r"\b(module_comedi_\w*driver|comedi_\w*auto_config|comedi_driver_register)\s*\(",
     "sound": r"\b(snd_card_new|snd_card_register)\s*\(",
     "rtc": r"\b(devm_rtc_register_device|devm_rtc_device_register)\s*\(",
     "watchdog": r"\b(devm_)?watchdog_register_device\s*\(",
@@ -55,6 +58,12 @@ SUBSYSTEM_PATTERNS: dict[str, str] = {
     "power-supply": r"\b(devm_)?power_supply_register\w*\s*\(",
 }
 
+# comedi subdevices the S6 test reads (vdevgen-comedi), directly or through the shared
+# 8255 / 8254 / common-attach helpers that create them
+COMEDI_INPUTS = re.compile(r"COMEDI_SUBD_(AI|DI|DIO|COUNTER|MEMORY)\b|\bsubdev_8255_\w*init\b|"
+                           r"\bcomedi_8254_\w+|\b\w+_common_attach\b|\bni_tio_init\b")
+COMEDI_OUTPUTS = re.compile(r"COMEDI_SUBD_(AO|DO|PROC|CALIB|PWM|TIMER)\b")
+
 HW_ACCESS = {
     "mmio_read": r"\b(readb|readw|readl|readq|ioread8|ioread16|ioread32|ioread32be|ioread16be|__raw_read\w|readl_relaxed|readw_relaxed|readb_relaxed)\s*\(",
     "mmio_write": r"\b(writeb|writew|writel|writeq|iowrite8|iowrite16|iowrite32|iowrite32be|__raw_write\w|writel_relaxed|writew_relaxed|writeb_relaxed)\s*\(",
@@ -68,7 +77,9 @@ HW_ACCESS = {
     "irq": r"\b(request_irq|request_threaded_irq|devm_request_irq|devm_request_threaded_irq|pci_alloc_irq_vectors|pci_enable_msi\w*)\s*\(",
 }
 
-DATA_PATH_NAME = re.compile(r"(rx|recv|receive|read|poll|interrupt|irq|isr|intr|event|report|sample|xmit|tx|napi)", re.I)
+# insn_bits: comedi's digital I/O callback (its analog/counter reads are *_insn_read)
+DATA_PATH_NAME = re.compile(r"(rx|recv|receive|read|poll|interrupt|irq|isr|intr|event|report|sample|xmit|tx|napi|"
+                            r"insn_bits)", re.I)
 
 
 class FunctionInfo(BaseModel):
@@ -99,7 +110,18 @@ class DriverFacts(BaseModel):
     total_chars: int = 0
 
     def data_path_functions(self) -> list[str]:
+        if "comedi" in self.subsystems:
+            # comedi boards are read with the COMEDI_INSN ioctl: their insn_bits / insn_read
+            # callbacks are the data path (the interrupt serves asynchronous commands only)
+            insn = [f.name for f in self.functions if re.search(r"insn_(bits|read)", f.name)]
+            if insn:
+                return insn
         return [f.name for f in self.functions if {"irq", "napi", "data"} & set(f.roles)]
+
+    def exercised_irq_handlers(self) -> list[str]:
+        """IRQ handlers the S6 test can make run (a comedi board's serves asynchronous
+        commands only, which the test does not start)"""
+        return [] if "comedi" in self.subsystems else self.irq_handlers
 
     def summary_lines(self) -> list[str]:
         out = [f"module: {self.module}", f"bus: {self.bus}", f"exposes: {', '.join(self.subsystems) or 'unknown'}"]
@@ -145,6 +167,11 @@ def analyze(src: DriverSource, linux_src: Path) -> DriverFacts:
         facts.bus_info = registry.get(bus).extract_info(allt, defines)
 
     facts.subsystems = [s for s, pat in SUBSYSTEM_PATTERNS.items() if re.search(pat, allt)]
+    if "comedi" in facts.subsystems and COMEDI_OUTPUTS.search(code) and not COMEDI_INPUTS.search(code):
+        # an output-only board (analog/digital out, motion): no data comes from the device,
+        # the interface (/dev/comediN) is the target (S5). The driver's own files only: the
+        # directory's headers declare the other boards' shared attach helpers
+        facts.subsystems[facts.subsystems.index("comedi")] = "comedi-output"
     facts.hw_access = {k: len(re.findall(p, allt)) for k, p in HW_ACCESS.items()}
     facts.bars = sorted(set(re.findall(r"pci(?:m)?_(?:iomap|resource_start|resource_len|ioremap_bar|iomap_regions\w*)\s*\(\s*\w+\s*,\s*([^,)]+)", allt)))[:12]
 

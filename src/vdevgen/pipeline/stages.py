@@ -42,7 +42,7 @@ IFACE_CLASSES = {
     "misc": {"misc"}, "tty": {"tty"}, "sound": {"sound"}, "rtc": {"rtc"},
     "watchdog": {"watchdog"}, "gpio": {"gpio", "gpiochip"}, "fb": {"graphics"}, "drm": {"drm"},
     "mtd": {"mtd"}, "i2c-adapter": {"i2c-adapter", "i2c-dev"}, "spi-master": {"spi_master"},
-    "bluetooth": {"bluetooth"},
+    "bluetooth": {"bluetooth"}, "comedi": {"comedi"}, "comedi-output": {"comedi"},
     "regulator": {"regulator"}, "phy": {"phy"}, "pwm": {"pwm"}, "nvmem": {"nvmem"},
     "thermal": {"thermal"}, "led": {"leds"}, "power-supply": {"power_supply"},
     "remoteproc": {"remoteproc"}, "dma-engine": {"dma"},
@@ -52,7 +52,7 @@ IFACE_CLASSES = {
 
 # subsystems for which the guest agent has an S6 data check (rootfs/agent/init: exercise())
 DATA_CHECKS = {"net", "can", "wireless", "input", "hwmon", "iio", "block", "rtc", "misc", "char", "tty",
-               "bluetooth"}
+               "bluetooth", "comedi"}
 
 
 def s6_measurable(facts: DriverFacts) -> bool:
@@ -118,7 +118,7 @@ def _hits_summary(rep: GuestReport, facts: DriverFacts) -> str:
         return "(no per-function profile available)"
     hit = sorted((f for f in rep.module_functions if rep.hits.get(f)), key=lambda f: -rep.hits[f])
     miss = [f for f in rep.module_functions if not rep.hits.get(f)]
-    interesting = set(facts.data_path_functions()) | {facts.probe or ""} | set(facts.irq_handlers)
+    interesting = set(facts.data_path_functions()) | {facts.probe or ""} | set(facts.exercised_irq_handlers())
     miss_int = [f for f in miss if f in interesting]
     return ("Driver functions that ran (calls): "
             + (", ".join(f"{f}({rep.hits[f]})" for f in hit[:40]) or "none")
@@ -239,7 +239,11 @@ def evaluate(rep: GuestReport, serial: str, facts: DriverFacts, bus: BusPlugin,
     if problems:
         ev.failed = Stage.S6_DATA
         ev.details = "\n".join(problems) + "\n" + _hits_summary(rep, facts)
-        if not dp_ran:
+        if not dp_ran and "comedi" in facts.subsystems:
+            ev.hints.append("None of the driver's insn_bits / insn_read callbacks ran: the board must attach "
+                            "(auto_attach succeeds) with its input subdevices, which the COMEDI_INSN reads "
+                            "then reach; no interrupt is needed.")
+        elif not dp_ran:
             ev.hints.append("The driver's RX/interrupt path never ran: the device must raise its interrupt "
                             "and deliver data (timer-driven) once the driver enables it.")
         return ev

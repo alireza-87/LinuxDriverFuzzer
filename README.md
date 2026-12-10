@@ -200,7 +200,25 @@ pytest -q tests                    # units + TUI smoke; the e2e tests need Docke
    - Options:
      - all backends: iterations, target stage, source budget
      - Claude: effort
-     - Ollama: `num_ctx`, temperature, think
+     - Ollama: `num_ctx`, temperature, think, and **Resume cut-off** (on by default). Some
+       models stop their output at a random point with an ordinary "stop", mid-sentence or
+       mid-code. qwen3.8 27B does this in a third to a half of its answers, with its MTP
+       draft on or off. The answer is then empty, or its code ends half-written.
+       - With the switch on, the output so far goes back to the model and generation goes on
+         from where it stopped. A cut in the code continues the code. A cut in the thinking
+         gets the answer written from the reasoning already done, with thinking off.
+       - It resumes at most `max_resumes` (3) times per answer, within `num_predict` and the
+         context.
+       - At a cut the model often stops again right away; at the cut spot it gives its end
+         token 25–70% probability. Such a try is retried at once, alternately from the spot
+         and from the start of its line, up to 12 times. Each try takes under a second (the
+         prompt is cached) and doesn't count as a resume.
+       - Code that is complete but only lacks its closing ``` isn't treated as a cut.
+       - The benchmark report counts the cuts: the Effort table has the totals, and the Drivers
+         table and CSV show them per driver ("LLM cut-offs": `2`, or `2 (1 lost)`). Each cut is
+         listed in the driver's run log.
+       - The run log shows `LLM warning: the model stopped by itself … resumed`, and `llm.json`
+         lists the resumes. CLI: `-o resume=false` switches it off.
 3. **Analyze** shows what the harness extracted. **Start ▶** (F5) runs the loop, **Cancel**
    (F6) stops it. The stage table and the Log tab update live.
 4. **Launch VM** (F7) boots the run's best device with a guest shell. **Runs…** (F8) picks
@@ -245,7 +263,7 @@ vdevgen fuzz-status <run-id>                # campaigns, execs, crashes
 | S3_ENUM | the kernel enumerates the device with IDs from the driver's match table |
 | S4_PROBE | the driver's `probe()` succeeds (device bound in sysfs), both at load and again after an unbind/bind (see coverage below); the feedback says which of the two failed |
 | S5_IFACE | the driver's interface appears (net device, `/dev` node, hwmon, input, ...) |
-| S6_DATA | data reaches user space *and* at least one PAYLOAD fuzz point was hit. Data checks exist for net, input, hwmon, iio, block, rtc, char/misc, tty (raw mode, see USB) and bluetooth (HCI packets captured by `hcidump` on a raw HCI socket). For other interfaces the run's target is lowered to S5 automatically |
+| S6_DATA | data reaches user space *and* at least one PAYLOAD fuzz point was hit. Data checks exist for net, input, hwmon, iio, block, rtc, char/misc, tty (raw mode, see USB), comedi (`vdevgen-comedi` reads every digital input, analog input, counter and memory subdevice with the `COMEDI_INSN` ioctl, as comedi programs do; a plain `read()` returns data only during an asynchronous command) and bluetooth (HCI packets captured by `hcidump` on a raw HCI socket). The agent finds interfaces up to 8 levels below the bound device: a UART's `ttyS*` sits under its serial-port devices, a disk under the storage controller's port, host and target. For other interfaces the run's target is lowered to S5 automatically |
 
 If QEMU itself dies at S2 (a crash in the generated device, often in a handler the guest's
 driver triggers during boot), vdevgen re-runs that boot once under gdb. The model then gets
@@ -366,6 +384,57 @@ fuzzing work on it.
 - An in-tree benchmark enables each driver's `CONFIG_…=m` in the shared kernel build, the same
   as single runs do. The kernel image changes, so older runs' fuzz campaigns lose built-in
   kernel scope (their modules still work).
+
+## Self-test (QEMU's own devices, no LLM)
+
+The self-test checks vdevgen itself. It runs the normal stage checks (S2 to S6) for drivers
+whose device QEMU already emulates (e1000, AHCI, PCI serial, USB keyboard, …), using QEMU's
+own device instead of a generated one. No LLM is used, so it costs no tokens, and QEMU is not
+rebuilt.
+
+These devices are known to work. So a driver that stops at S5/S6, or that binds although a
+check says it did not, points at vdevgen's checks first.
+
+To run it:
+- **TUI:** Driver → *Self-test: QEMU's own devices*, then Start. Results appear in the
+  **Self-test** tab.
+- **CLI:**
+
+  ```
+  vdevgen selftest              # one driver per interface and bus (~30 drivers, ~15 min)
+  vdevgen selftest --all        # every driver QEMU emulates that can be attached (~90)
+  vdevgen selftest -m e1000 -m ahci
+  ```
+
+How it finds and connects QEMU's device:
+- **PCI:** `docker/scripts/qemu-probe.py` creates every device of the QEMU binary once and reads
+  its IDs; the result is cached per binary. The IDs are matched against the driver's ID table
+  and the compiled module's aliases.
+- **USB / I2C:** the device types of the QEMU file the driver index matched.
+- **The other end each device needs:**
+
+  | The device has | It gets |
+  |---|---|
+  | `netdev=` | a user-mode network whose host, 10.99.0.2, answers the agent's ping |
+  | `chardev=` | a serial line that sends text |
+  | `drive=`, or an IDE/SCSI/SD bus | a 4 MiB disk |
+  | `audiodev=`, or an HDA bus | a silent audio backend and a codec |
+  | a USB bus | a USB keyboard |
+
+- **Input devices:** `docker/scripts/selftest-vm.py` presses a key and moves the mouse through
+  QMP while the guest runs.
+
+Results go to `runs/selftest-<time>/`. That folder holds `report.md`, `results.json` and one
+folder per driver with the logs of each QEMU device tried. Each driver gets one result:
+
+| Result | Meaning |
+|---|---|
+| **pass** | it reached its target stage |
+| **CHECK vdevgen** | it stopped at S5/S6, or it bound although a check said it did not |
+| **driver/device** | the driver did not take QEMU's device (S2 to S4, a crash) |
+| **skipped** | QEMU's device is not in this binary, or the module does not build |
+
+Platform and SPI devices are left out: QEMU has them only on their own boards.
 
 ## Observability (OpenLIT)
 

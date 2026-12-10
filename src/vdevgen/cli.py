@@ -235,6 +235,27 @@ def runs(limit: int = 30,
 
 
 @app.command()
+def selftest(all_drivers: bool = typer.Option(False, "--all",
+                                               help="every driver QEMU emulates (default: one per interface and bus)"),
+             module: Optional[list[str]] = typer.Option(None, "-m", "--module", help="test only these drivers"),
+             arch: str = typer.Option("x86_64", help="x86_64 or arm64")) -> None:
+    """Run vdevgen's checks with QEMU's own devices (no LLM). They are known to work: one that
+    stops at S5/S6 points at vdevgen."""
+    from .pipeline import selftest as st
+    root = st.run("all" if all_drivers else "one", arch, module,
+                  on_event=lambda k, d: con.print(d["line"], markup=False, highlight=False) if k == "log" else None)
+    t = Table("driver", "bus", "interface", "QEMU device", "reached", "result", "why")
+    color = {"pass": "green", "check": "red", "driver": "yellow", "skipped": "dim", "error": "magenta"}
+    for r in st.load(root):
+        cat = st.category(r)
+        t.add_row(r.module, r.bus, r.interface, r.device or "-",
+                  (r.reached or "-") + (f" / {r.target}" if r.target else ""),
+                  f"[{color[cat]}]{cat}[/]", escape(r.reason[:120]))
+    con.print(t)
+    con.print(f"{st.counts(st.load(root))}\nreport: {root / 'report.md'}")
+
+
+@app.command()
 def launch(run_id: str = typer.Argument(..., help="run id (directory name under runs/)")) -> None:
     """Boot a run's best device with an interactive guest shell (in this terminal)."""
     from .session.launch import session_for_run

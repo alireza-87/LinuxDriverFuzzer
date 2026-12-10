@@ -199,15 +199,18 @@ fi
 
 # ----------------------------------------------------- what did it bind to?
 BOUND=
-for drv in $(our_drivers); do
+# one driver directory per line: a driver's name may hold spaces ("i6300ESB timer")
+our_drivers > /tmp/our_drivers
+while IFS= read -r drv; do
+    [ -n "$drv" ] || continue
     bus=$(echo "$drv" | cut -d/ -f4)
-    r "DRIVER bus=$bus name=$(basename "$drv")"
+    r "DRIVER bus=$bus name=$(basename "$drv" | tr ' ' _)"
     for d in $(bound_devs "$drv"); do
         p=$(readlink -f "$drv/$d")
         r "BOUND bus=$bus dev=$d path=$p"
         BOUND="$BOUND $p"
     done
-done
+done < /tmp/our_drivers
 [ -z "$BOUND" ] && r "NOBIND"
 # probes the driver core put off (missing clock, reset, GPIO, regulator,
 # PHY, DMA channel, ...): the reason is in the line
@@ -263,8 +266,11 @@ fi
 # ------------------------------------------- interfaces the driver exposes
 IFACES=/tmp/ifaces
 : > $IFACES
+# Deep enough for class devices behind intermediate devices: a serial port's tty
+# (device/<port ctrl>/<port>/tty/ttyS1) or a disk behind a storage controller
+# (device/ata1/host0/target0:0:0/0:0:0:0/block/sda/sda1)
 for p in $BOUND; do
-    for s in $(find "$p" -mindepth 2 -maxdepth 4 -name subsystem 2>/dev/null); do
+    for s in $(find "$p" -mindepth 2 -maxdepth 8 -name subsystem 2>/dev/null); do
         d=$(dirname "$s")
         sub=$(basename "$(readlink "$s")")
         name=$(basename "$d")
@@ -339,6 +345,25 @@ exercise() {
                    dd bs=256 count=16 2>/dev/null; } <> "/dev/$devname" | wc -c)
             [ -s /tmp/stty.err ] && r "LOG stty /dev/$devname: $(head -c 200 /tmp/stty.err | tr '\n' ' ')"
             r "READ subsystem=$sub dev=/dev/$devname bytes=$n"
+            ;;
+        comedi)
+            # comedi programs read inputs with the COMEDI_INSN ioctl (vdevgen-comedi); a plain
+            # read() of /dev/comediN returns data only while an asynchronous command runs.
+            # comediN_subdM are comediN's asynchronous subdevices: comediN covers them
+            case "$name" in *_subd*) return ;; esac
+            [ -n "$devname" ] && [ -c "/dev/$devname" ] || return
+            command -v vdevgen-comedi >/dev/null || { r "SKIP subsystem=comedi (no vdevgen-comedi)"; return; }
+            # no `timeout`: it runs in fuzz mode too (every loop round reads the inputs); each
+            # ioctl returns once the driver's own wait for the device (comedi_timeout) ends
+            out=$(vdevgen-comedi "/dev/$devname" 2>&1 | head -n1)
+            case "$out" in
+                READ\ *) r "$out" ;;
+                *) r "READ subsystem=comedi dev=/dev/$devname bytes=0 results=helper-failed" ;;
+            esac
+            ;;
+        scsi_generic|bsg)
+            # SCSI pass-through nodes only answer commands written to them first (a read would
+            # block): the disk's block device, found as well, reads through the same host
             ;;
         bluetooth)
             # user space receives HCI traffic through a raw HCI socket (hcidump)

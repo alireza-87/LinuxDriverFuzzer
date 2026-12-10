@@ -85,6 +85,13 @@ class VdevgenApp(App):
     #ksrc_row { height: auto; }
     #custom { display: none; height: auto; }
     #bench { display: none; height: auto; }
+    #selftest { display: none; height: auto; }
+    .hint { color: $text-muted; height: auto; }
+    #st_top { height: auto; }
+    #st_pick { width: 1fr; }
+    #st_summary { height: auto; padding: 0 1; }
+    #st_table { height: 1fr; min-height: 8; }
+    #st_detail { height: auto; max-height: 8; padding: 0 1; border-top: solid $panel; color: $text-muted; }
     #bench_folder_box { display: none; height: auto; }
     #bench_kernel_box { height: auto; }
     .brow { height: auto; }
@@ -147,6 +154,8 @@ class VdevgenApp(App):
         self._bench_shown: dict = {}
         self.bench_name: str | None = None
         self.out_applied = ""             # the output folder in use ("" = the default runs/)
+        self.st_results: list = []        # the self-test shown in the Self-test tab (pipeline/selftest.Result)
+        self.st_dir = ""
 
     # ------------------------------------------------------------- layout
     def compose(self) -> ComposeResult:
@@ -187,6 +196,12 @@ class VdevgenApp(App):
                     yield DataTable(id="bench_table", cursor_type="row")
                     with VerticalScroll(id="bench_report_box"):
                         yield Markdown("", id="bench_report")
+                with TabPane("Self-test", id="tab_selftest"):
+                    with Horizontal(id="st_top"):
+                        yield Select([], prompt="self-tests…", id="st_pick")
+                    yield Static("start one: Driver → Self-test, then Start", id="st_summary")
+                    yield DataTable(id="st_table", cursor_type="row")
+                    yield Static("", id="st_detail")
         yield Footer()
 
     def _compose_driver(self, s) -> ComposeResult:
@@ -195,6 +210,7 @@ class VdevgenApp(App):
             yield RadioButton(f"Linux {s.versions.linux} kernel tree", value=True, id="k_intree")
             yield RadioButton("Custom driver project", id="k_custom")
             yield RadioButton("Benchmark: many drivers", id="k_bench")
+            yield RadioButton("Self-test: QEMU's own devices (no LLM)", id="k_selftest")
         with Vertical(id="intree"):
             with Horizontal(id="search_row"):
                 yield Input(placeholder="search module / path / CONFIG_", id="drv_search")
@@ -216,6 +232,7 @@ class VdevgenApp(App):
                                         "names are also looked for next to the project)", id="custom_fw")
                 yield Button("Browse…", id="browse_custom_fw")
         yield from self._compose_bench(s)
+        yield from self._compose_selftest()
         yield Static("loading kernel driver index…", id="drv_info")
 
     def _compose_bench(self, s) -> ComposeResult:
@@ -261,6 +278,18 @@ class VdevgenApp(App):
                 yield SelectionList(id="bench_dirlist")
             yield Input(placeholder="benchmark name (optional)", id="bench_name")
             yield Static("", id="bench_count")
+
+    def _compose_selftest(self) -> ComposeResult:
+        """self-test mode: vdevgen's checks with QEMU's own devices (pipeline/selftest.py)"""
+        with Vertical(id="selftest"):
+            yield Static("Runs vdevgen's checks with devices QEMU already emulates (e1000, AHCI, PCI serial, "
+                         "USB keyboard, …), no LLM and no tokens. These devices work, so a driver that stops "
+                         "at S5/S6 points at vdevgen's checks, not at the device. Results: the Self-test tab.",
+                         classes="hint")
+            yield Select([("One driver per interface and bus (quick)", "one"),
+                          ("Every driver QEMU emulates (hours)", "all")],
+                         value="one", allow_blank=False, id="st_scope")
+            yield Input(placeholder="…or only these modules, comma-separated (optional)", id="st_modules")
 
     def _compose_output(self) -> ComposeResult:
         yield Static("Output", classes="section")
@@ -311,6 +340,12 @@ class VdevgenApp(App):
                 yield Label("Ollama think")
                 yield Switch(value=s.ollama.think, id="think")
             with Horizontal(classes="opt"):
+                yield Label("Resume cut-off")
+                yield Switch(value=s.ollama.resume, id="resume",
+                             tooltip="the model sometimes ends its output by itself in the middle (an empty "
+                                     "answer, or half-written code): go on from where it stopped instead of "
+                                     f"losing the answer (at most {s.ollama.max_resumes} times per answer)")
+            with Horizontal(classes="opt"):
                 yield Label("Placeholder firmware")
                 yield Switch(value=True, id="fw_placeholder",
                              tooltip="firmware files the driver requests but found nowhere are installed as "
@@ -326,6 +361,10 @@ class VdevgenApp(App):
         self.load_index()
         self.load_models("claude")
         self.refresh_bench_pick()
+        st = self.query_one("#st_table", DataTable)
+        for col in ("driver", "bus", "interface", "QEMU device", "reached / target", "result", "why"):
+            st.add_column(col, key=col)
+        self.refresh_selftest_pick()
         self.query_one("#drv_search", Input).focus()
         from .. import telemetry
         telemetry.setup()                     # no-op if the CLI already did it
@@ -408,6 +447,7 @@ class VdevgenApp(App):
         self.query_one("#intree").display = kind == "k_intree"
         self.query_one("#custom").display = kind == "k_custom"
         self.query_one("#bench").display = kind == "k_bench"
+        self.query_one("#selftest").display = kind == "k_selftest"
         if kind == "k_bench":
             if not self.bench_index and self.index:
                 self.bench_index = self.index
@@ -514,7 +554,8 @@ class VdevgenApp(App):
         return {"num_ctx": int(self.query_one("#num_ctx", Input).value or 0) or settings().ollama.num_ctx,
                 "num_predict": int(self.query_one("#num_predict", Input).value or 0) or settings().ollama.num_predict,
                 "temperature": float(self.query_one("#temperature", Input).value or 0.2),
-                "think": self.query_one("#think", Switch).value}
+                "think": self.query_one("#think", Switch).value,
+                "resume": self.query_one("#resume", Switch).value}
 
     # ------------------------------------------------------------ actions
     @on(Button.Pressed, "#analyze")
@@ -557,6 +598,9 @@ class VdevgenApp(App):
     @on(Button.Pressed, "#start")
     def action_start(self) -> None:
         if self.running or not self.apply_output():
+            return
+        if self.query_one("#k_selftest", RadioButton).value:
+            self.start_selftest()
             return
         from ..pipeline.models import DriverSpec, RunConfig
         s = settings()
@@ -653,6 +697,114 @@ class VdevgenApp(App):
             self.cancel_event.set()
             kill_children()   # a running claude call stops now; VM/builds stop after the current step
             self.notify("cancelling…")
+
+    # ---------------------------------------------------------- self-test
+    ST_COLOR = {"pass": "green", "check": "red", "driver": "yellow", "skipped": "dim", "error": "magenta"}
+    ST_LABEL = {"pass": "pass", "check": "CHECK vdevgen", "driver": "driver/device", "skipped": "skipped",
+                "error": "error"}
+
+    def start_selftest(self) -> None:
+        scope = str(self.query_one("#st_scope", Select).value)
+        mods = [m.strip() for m in self.query_one("#st_modules", Input).value.split(",") if m.strip()] or None
+        self.running = True
+        self.cancel_event = threading.Event()
+        self.query_one("#start", Button).disabled = True
+        self.query_one("#cancel", Button).disabled = False
+        self.query_one("#st_table", DataTable).clear()
+        self.query_one("#st_detail", Static).update("")
+        self.st_results = []
+        self.query_one("#st_summary", Static).update("starting the self-test…")
+        self.query_one("#tabs", TabbedContent).active = "tab_selftest"
+        self.log_line("── self-test: " + (", ".join(mods) if mods else
+                                           "one driver per interface" if scope == "one" else "every driver") + " ──")
+        self.selftest_worker(scope, mods, self.cancel_event)
+
+    @work(thread=True, group="selftest")
+    def selftest_worker(self, scope: str, mods, cancel: threading.Event) -> None:
+        from ..pipeline import selftest as st
+        root = None
+        try:
+            root = st.run(scope, "x86_64", mods, cancel=cancel,
+                          on_event=lambda k, d: self.call_from_thread(self.selftest_event, k, d))
+        except Exception as e:
+            self.call_from_thread(self.log_line, f"ERROR: self-test: {type(e).__name__}: {e}")
+            self.call_from_thread(self.notify, f"self-test failed: {e}", severity="error")
+        self.call_from_thread(self.selftest_finished, root)
+
+    def selftest_event(self, kind: str, data: dict) -> None:
+        from ..pipeline import selftest as st
+        if kind == "log":
+            self.log_line(data["line"])
+        elif kind == "started":
+            self.st_dir = data["dir"]
+            self.query_one("#st_summary", Static).update(
+                f"{data['n']} drivers to test ({data['left_out']} more exist only on their own boards)\n{data['dir']}")
+        elif kind == "driver":
+            self.query_one("#st_summary", Static).update(
+                f"testing {data['i']}/{data['n']}: {data['module']}\n{self.st_dir}")
+        elif kind == "result":
+            r = st.Result(**data)
+            self.st_results.append(r)
+            self._st_add_row(r)
+
+    def _st_add_row(self, r) -> None:
+        from ..pipeline import selftest as st
+        from rich.markup import escape
+        cat = st.category(r)
+        self.query_one("#st_table", DataTable).add_row(
+            escape(r.module), r.bus, escape(r.interface), escape(r.device or "-"),
+            (r.reached or "-") + (f" / {r.target}" if r.target else ""),
+            f"[{self.ST_COLOR[cat]}]{self.ST_LABEL[cat]}[/]", escape(r.reason[:100]))
+
+    def selftest_finished(self, root) -> None:
+        from ..pipeline import selftest as st
+        self.running = False
+        self.query_one("#start", Button).disabled = False
+        self.query_one("#cancel", Button).disabled = True
+        if root is None:
+            return
+        c = st.counts(st.load(root))
+        msg = (f"self-test: {c['pass']} pass, {c['check']} stopped at S5/S6 (check vdevgen), "
+               f"{c['driver']} not taken by the driver, {c['skipped']} skipped, {c['error']} errors")
+        self.query_one("#st_summary", Static).update(f"{msg}\n{root / 'report.md'}")
+        self.notify(msg, severity="warning" if c["check"] or c["error"] else "information", timeout=15)
+        self.refresh_selftest_pick(select=str(root))
+
+    def refresh_selftest_pick(self, select: str | None = None) -> None:
+        from ..pipeline import selftest as st
+        roots = [str(f.parent) for f in st.list_selftests()]
+        pick = self.query_one("#st_pick", Select)
+        with pick.prevent(Select.Changed):
+            pick.set_options([(Path(r).name, r) for r in roots])
+            if select in roots:
+                pick.value = select
+
+    @on(Select.Changed, "#st_pick")
+    def _selftest_picked(self, ev: Select.Changed) -> None:
+        from ..pipeline import selftest as st
+        if ev.value is Select.BLANK or not ev.value or self.running:
+            return
+        root = Path(str(ev.value))
+        self.st_dir = str(root)
+        self.st_results = st.load(root)
+        self.query_one("#st_table", DataTable).clear()
+        for r in self.st_results:
+            self._st_add_row(r)
+        c = st.counts(self.st_results)
+        self.query_one("#st_summary", Static).update(
+            f"{c['pass']} pass, {c['check']} stopped at S5/S6 (check vdevgen), {c['driver']} not taken by the "
+            f"driver, {c['skipped']} skipped, {c['error']} errors\n{root / 'report.md'}")
+
+    @on(DataTable.RowHighlighted, "#st_table")
+    def _selftest_row(self, ev: DataTable.RowHighlighted) -> None:
+        rows = self.st_results
+        if ev.cursor_row is None or not 0 <= ev.cursor_row < len(rows):
+            return
+        r = rows[ev.cursor_row]
+        folder = Path(self.st_dir) / r.module / (r.device or "")
+        from rich.text import Text
+        self.query_one("#st_detail", Static).update(
+            Text(f"{r.module} → {r.device or 'no QEMU device'}: {r.reason or r.status}\n{folder}"))
 
     # ---------------------------------------------------------- benchmark
     def bench_mode(self) -> bool:

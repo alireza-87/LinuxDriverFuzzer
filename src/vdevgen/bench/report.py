@@ -35,6 +35,14 @@ def _dur(s: float) -> str:
     return f"{s // 3600}h{s % 3600 // 60:02d}m" if s >= 3600 else f"{s // 60}m{s % 60:02d}s"
 
 
+def _cuts(r: BenchResult) -> str:
+    """times the model stopped by itself mid-output: "2", or "2 (1 lost)" if not all were resumed"""
+    if not r.llm_cut_offs:
+        return ""
+    lost = r.llm_cut_offs - r.llm_resumed
+    return f"{r.llm_cut_offs}" + (f" ({lost} lost)" if lost else "")
+
+
 def _kernel(spec: BenchSpec, results: dict[str, BenchResult]) -> str:
     for r in results.values():
         f = paths().runs / (r.run_id or "-") / "kernel" / "kernelrelease"
@@ -174,6 +182,9 @@ def render(spec: BenchSpec, results: dict[str, BenchResult]) -> str:
         w(f"| Cost | ${cost:.2f}" + (f" (${cost / len(working):.2f} per working device)" if working else "") + " |")
         w(f"| Time | {_dur(secs)} total, {_dur(secs / len(done))} per driver |")
         w(f"| LLM iterations | {sum(r.iterations for r in done)} |")
+        cuts, resumed = sum(r.llm_cut_offs for r in done), sum(r.llm_resumed for r in done)
+        if cuts:
+            w(f"| LLM stopped by itself mid-output | {cuts} times: {resumed} resumed, {cuts - resumed} lost |")
         if working:
             its = [r.success_iteration for r in working if r.success_iteration]
             if its:
@@ -184,17 +195,17 @@ def render(spec: BenchSpec, results: dict[str, BenchResult]) -> str:
 
     w("## Drivers")
     w("")
-    w("| # | Driver | Bus | Outcome | Best stage | Target | Iterations | Working at | Tokens in/out | Cost | Time | Run |")
-    w("|---:|---|---|---|---|---|---:|---:|---|---:|---:|---|")
+    w("| # | Driver | Bus | Outcome | Best stage | Target | Iterations | Working at | LLM cut-offs | Tokens in/out | Cost | Time | Run |")
+    w("|---:|---|---|---|---|---|---:|---:|---|---|---:|---:|---|")
     for i, d in enumerate(spec.drivers, 1):
         r = results.get(d.key)
         if not r:
-            w(f"| {i} | {_cell(d.label)} | | {OUTCOME_TEXT['pending']} | | | | | | | | |")
+            w(f"| {i} | {_cell(d.label)} | | {OUTCOME_TEXT['pending']} | | | | | | | | | |")
             continue
         w(f"| {i} | {_cell(d.label)} | {r.bus} | {OUTCOME_TEXT.get(r.outcome, r.outcome)} | "
           f"{r.best_stage_name if r.outcome in ('working', 'failed') else ''} | "
           f"{r.target_stage if r.outcome in ('working', 'failed') else ''} | {r.iterations or ''} | "
-          f"{r.success_iteration or ''} | {r.tokens_in:,}/{r.tokens_out:,} | {r.cost_usd:.2f} | "
+          f"{r.success_iteration or ''} | {_cuts(r)} | {r.tokens_in:,}/{r.tokens_out:,} | {r.cost_usd:.2f} | "
           f"{_dur(r.seconds) if r.seconds else ''} | {('`' + r.run_id + '`') if r.run_id else ''} |")
     w("")
 
@@ -244,7 +255,8 @@ def render(spec: BenchSpec, results: dict[str, BenchResult]) -> str:
 
 def write_csv(spec: BenchSpec, results: dict[str, BenchResult], path: Path) -> None:
     cols = ["key", "label", "module", "bus", "outcome", "best_stage", "target_stage", "target_lowered",
-            "iterations", "success_iteration", "tokens_in", "tokens_out", "cost_usd", "seconds", "run_id", "reason"]
+            "iterations", "success_iteration", "tokens_in", "tokens_out", "cost_usd", "seconds", "run_id", "reason",
+            "llm_cut_offs", "llm_resumed"]
     with path.open("w", newline="") as fh:
         wr = csv.writer(fh)
         wr.writerow(cols)

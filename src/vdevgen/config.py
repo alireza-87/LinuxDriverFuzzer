@@ -124,6 +124,8 @@ class OllamaDefaults(BaseModel):
     num_predict: int = 40960
     think: bool = True
     timeout_s: int = 3600
+    resume: bool = True          # go on with an answer the model stopped in the middle of (llm/ollama_backend.py)
+    max_resumes: int = 3
 
 
 class TelemetryDefaults(BaseModel):
