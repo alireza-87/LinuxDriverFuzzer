@@ -19,6 +19,10 @@ class FakeClient:
     def ps(self):
         return SimpleNamespace(models=[SimpleNamespace(model="m", name="m", size=100, size_vram=100)])
 
+    def _request(self, cls, method, url, json=None, stream=False):
+        # the backend sends /api/chat itself (truncate/shift off): the same body as chat(**kw)
+        return self.chat(**json)
+
     def chat(self, **kw):
         for i in range(self.n_think + self.n_ans):
             time.sleep(self.delay)

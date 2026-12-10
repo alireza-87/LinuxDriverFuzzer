@@ -39,6 +39,27 @@ async def test_pick_driver_and_models():
         assert app.chosen_model().startswith("qwen")
         opts = app.backend_options("ollama")
         assert opts["num_ctx"] > 0 and "think" in opts
+        # thinking: what the chosen model supports (Ollama /api/show), loaded with the model
+        think = app.query_one("#think", Select)
+        assert await _until(lambda: not any(w.group == "thinking" and w.is_running for w in app.workers))
+        from vdevgen.llm import registry
+        from vdevgen.llm.ollama_backend import thinking_choices
+        expected, default = thinking_choices(registry.get("ollama").thinking_levels(app.chosen_model()))
+        assert think.value == default       # the live model's default (on, for a model with on/off only)
+        app._thinking_ready(([False, "low", "medium", "high", "xhigh", "max"], "high"))      # Qwen4
+        await pilot.pause()
+        assert think.value == "high" and app.backend_options("ollama")["think"] == "high"
+        think.value = "low"
+        await pilot.pause()
+        assert app.backend_options("ollama")["think"] == "low"
+        app._thinking_ready(None)                       # a model with on/off only: low -> its default
+        await pilot.pause()
+        assert think.value == "on" and app.backend_options("ollama")["think"] is True
+        think.value = "off"
+        await pilot.pause()
+        app._thinking_ready(([False, "low", "high"], "high"))
+        await pilot.pause()
+        assert think.value == "off" and app.backend_options("ollama")["think"] is False      # off stays off
 
 
 async def test_custom_project_toggle_and_runs_screen(tmp_path):

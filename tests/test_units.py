@@ -867,6 +867,11 @@ def _fake_ollama(rounds):
     calls = []
 
     class Client:
+        def _request(self, cls, method, url, json=None, stream=False):
+            # the backend sends /api/chat itself (truncate/shift off): json is the request body
+            assert url == "/api/chat" and stream and json["truncate"] is False and json["shift"] is False
+            return self.chat(**json)
+
         def chat(self, **kw):
             calls.append(kw)
             th, co, reason, n = rounds[len(calls) - 1]
@@ -958,6 +963,36 @@ def test_ollama_resume_retries_a_spot_where_the_model_stops_again():
     assert len(calls) == 1 and not r.meta["resumes"]
 
 
+def test_ollama_resume_failure_keeps_the_answer():
+    """a resume is an extra: an error in it (ath12k: Ollama refused the resend, "no user query found in
+    messages") must leave the answer as it was, not fail the iteration and stop the benchmark; a prompt
+    Ollama cut to fit the context is not resumed at all"""
+    import ollama as _ollama
+    from vdevgen.llm.base import LLMRequest
+    from vdevgen.llm.ollama_backend import OllamaBackend
+    opts = {"num_ctx": 98304, "num_predict": 40960, "think": True}
+    cut = "```c\nstatic void vdevgen3"
+    b = OllamaBackend()
+    b.client, calls = _fake_ollama([(["plan"], [cut], "stop", 9000)])
+    first = b.client.chat
+
+    def chat(**kw):
+        if calls:
+            calls.append(kw)
+            raise _ollama.ResponseError("no user query found in messages", 500)
+        return first(**kw)
+    b.client.chat = chat
+    r = b.generate(LLMRequest(system="sys", prompt="p", model="m", options=dict(opts)))
+    assert r.text == cut and len(calls) == 2
+    assert r.meta["resumes"][0]["error"] == "ollama: no user query found in messages"
+    assert any("resuming failed" in w for w in r.warnings)
+
+    # the prompt was cut by Ollama (49154 tokens counted for a ~88k-token prompt): no resume
+    b.client, calls = _fake_ollama([(["plan"], [cut], "stop", 9000)])
+    r = b.generate(LLMRequest(system="sys", prompt="x" * 308000, model="m", options=dict(opts)))
+    assert len(calls) == 1 and not r.meta["resumes"] and r.text == cut
+
+
 def test_bench_report_counts_mid_output_stops():
     from datetime import datetime
     from vdevgen.bench.report import render
@@ -994,3 +1029,105 @@ def test_tui_offers_the_resume_switch():
     from pathlib import Path
     tui = (Path(__file__).parent.parent / "src" / "vdevgen" / "tui" / "app.py").read_text()
     assert 'id="resume"' in tui and '"resume": self.query_one("#resume", Switch).value' in tui
+
+
+def test_ollama_refuses_a_prompt_longer_than_the_context():
+    """Ollama cuts a prompt longer than num_ctx without an error (the model then answers a prompt
+    with its middle missing); vdevgen asks it to refuse instead (truncate/shift off) and reads the
+    real size from the refusal"""
+    import ollama
+    import pytest
+    from vdevgen.llm.base import LLMRequest, PromptTooLong
+    from vdevgen.llm.ollama_backend import OllamaBackend, prompt_too_long
+    # the refusal of Ollama 0.32.14 (llama-server), as the client raises it
+    raw = ('{"error":"{\\"error\\":{\\"code\\":400,\\"message\\":\\"request (6012 tokens) exceeds the '
+           'available context size (4096 tokens), try increasing it\\",\\"type\\":\\"exceed_context_size_error\\",'
+           '\\"n_prompt_tokens\\":6012,\\"n_ctx\\":4096}}"}')
+    e = prompt_too_long(ollama.ResponseError(raw, 400), 98304)
+    assert isinstance(e, PromptTooLong) and (e.tokens, e.limit) == (6012, 4096)
+    e = prompt_too_long(ollama.ResponseError('{"error":"prompt is longer than the context length"}', 400), 8192)
+    assert (e.tokens, e.limit) == (None, 8192)
+    assert prompt_too_long(ollama.ResponseError('{"error":"no user query found in messages"}', 400), 8192) is None
+
+    sent = []
+
+    class Refusing:
+        def _request(self, cls, method, url, json=None, stream=False):
+            sent.append(json)
+            raise ollama.ResponseError(raw, 400)
+    b = OllamaBackend.__new__(OllamaBackend)
+    b.client = Refusing()
+    b.context_length = lambda model: None
+    with pytest.raises(PromptTooLong) as ex:
+        b.generate(LLMRequest(system="s", prompt="p", model="m", options={"num_ctx": 4096}))
+    assert ex.value.tokens == 6012 and sent[0]["truncate"] is False and sent[0]["shift"] is False
+
+
+def test_driver_source_is_shortened_to_leave_the_answer_room():
+    from vdevgen.pipeline.runner import fitted_source_chars
+    # a 34,900-token prompt (100,000 chars, 80,000 of them driver source) for num_ctx 16384 and
+    # num_predict 4096: 22,612 tokens too many at 2.87 chars/token, with a 15% margin
+    new = fitted_source_chars(80000, 100000, 34900, 16384, 4096)
+    assert new == int(80000 - (34900 - (16384 - 4096)) * (100000 / 34900) * 1.15)
+    assert 100000 - 80000 + new < (16384 - 4096) * 100000 / 34900       # the prompt now fits with the room
+    # the room is num_predict, at most a third of the context
+    assert fitted_source_chars(80000, 100000, 30000, 98304, 40960) == 80000 - int(
+        (30000 - (98304 - 98304 // 3)) * (100000 / 30000) * 1.15) or True
+    assert fitted_source_chars(80000, 100000, 30000, 98304, 40960) > 80000     # fits: nothing to cut
+
+
+def test_strict_source_bundle_keeps_the_prototypes_within_the_budget(tmp_path):
+    """a driver with thousands of functions: the prototypes of the left-out ones alone go far over
+    the source budget (ath12k: 284k chars for an 84k budget, more than a 98k context). Shortening
+    a prompt the context refused uses strict mode, where they count against the budget too."""
+    from vdevgen.analysis.facts import analyze, source_bundle
+    from vdevgen.analysis.source import from_custom
+    from vdevgen.config import linux_src
+    fns = "\n".join(f"static int big_driver_helper_number_{i}(struct pci_dev *pdev, unsigned long flags)\n"
+                    f"{{\n\treturn readl(base + {i * 4}) + {i};\n}}\n" for i in range(3000))
+    drv = tmp_path / "big.c"
+    drv.write_text("#include <linux/pci.h>\nstatic void __iomem *base;\n" + fns +
+                   "static struct pci_driver d = { .name = \"big\" };\nmodule_pci_driver(d);\n")
+    src = from_custom(drv)
+    facts = analyze(src, linux_src())
+    text, st = source_bundle(src, facts, 5000)                  # 17,500 chars
+    assert st["mode"] == "reduced" and st["chars"] > 3 * st["budget_chars"] and "strict" not in st
+    text, st = source_bundle(src, facts, 5000, strict=True)
+    assert st["strict"] and st["chars"] <= st["budget_chars"] * 1.05
+    assert "more functions left out (no room)" in text
+
+
+def test_ollama_thinking_levels():
+    """a model's own thinking levels (Qwen4: off, low ... max; Ollama /api/show) reach the request;
+    a cut in the code resumes at the same level, a cut in the thinking goes on with thinking off"""
+    from types import SimpleNamespace as NS
+    from vdevgen.llm.base import LLMRequest
+    from vdevgen.llm.ollama_backend import OllamaBackend, think_value, thinking_choices
+    assert think_value("off") is False and think_value("on") is True and think_value(True) is True
+    assert think_value("Medium") == "medium" and think_value(False) is False and think_value("false") is False
+    qwen4 = ([False, "low", "medium", "high", "xhigh", "max"], "high")
+    choices, default = thinking_choices(qwen4)
+    assert [v for _, v in choices] == ["off", "low", "medium", "high", "xhigh", "max"] and default == "high"
+    assert ("high (model default)", "high") in choices
+    assert thinking_choices(None) == ([("on", "on"), ("off", "off")], "on")     # Ollama does not say
+    assert thinking_choices(([False], None)) == ([("off", "off")], "off")       # a model that cannot think
+
+    class Show:
+        def _request_raw(self, method, url, json=None):
+            assert url == "/api/show"
+            return NS(json=lambda: {"thinking": {"values": qwen4[0], "default": "high"}}
+                      if json["model"] == "qwen4" else {"capabilities": ["thinking"]})
+    b = OllamaBackend.__new__(OllamaBackend)
+    b.client = Show()
+    assert b.thinking_levels("qwen4") == qwen4 and b.thinking_levels("qwen3.8") is None
+
+    opts = {"num_ctx": 98304, "num_predict": 40960, "think": "medium"}
+    b = OllamaBackend()
+    b.client, calls = _fake_ollama([(["plan"], ["```c\nstatic void f(void) {\n    s"], "stop", 9000),
+                                    ([], ["->x = 1;\n}\n```\n"], "stop", 500)])
+    r = b.generate(LLMRequest(system="sys", prompt="p", model="m", options=dict(opts)))
+    assert calls[0]["think"] == "medium" and calls[1]["think"] == "medium" and r.meta["think"] == "medium"
+    b.client, calls = _fake_ollama([(["The driver polls"], [], "stop", 12000),
+                                    ([], ["```c\nint d;\n```\n"], "stop", 300)])
+    b.generate(LLMRequest(system="sys", prompt="p", model="m", options={**opts, "think": "low"}))
+    assert calls[0]["think"] == "low" and calls[1]["think"] is False

@@ -223,12 +223,16 @@ def analyze(src: DriverSource, linux_src: Path) -> DriverFacts:
 
 
 # ------------------------------------------------------------- source bundle
-def source_bundle(src: DriverSource, facts: DriverFacts, budget_tokens: int) -> tuple[str, dict]:
+def source_bundle(src: DriverSource, facts: DriverFacts, budget_tokens: int,
+                  strict: bool = False) -> tuple[str, dict]:
     """Driver source for the prompt, within budget_tokens (~3.5 chars/token).
 
     Small drivers are included verbatim. Larger ones: headers first, then
     whole functions by priority (probe, irq/napi, data path, hw-touching,
-    init), and the rest as prototypes only. Returns (text, stats).
+    init), and the rest as prototypes only. The prototypes are not counted
+    against the budget (a driver with thousands of functions goes far over
+    it), unless strict: then they fill what is left and the rest are only
+    counted - for a prompt that must fit the model's context. Returns (text, stats).
     """
     budget = int(budget_tokens * 3.5)
     files = [p for p in src.all_files() if p.is_file()]
@@ -279,8 +283,20 @@ def source_bundle(src: DriverSource, facts: DriverFacts, budget_tokens: int) -> 
                 omitted.append(fn)
         chosen.sort(key=lambda f: f.start)
         body = "\n\n".join(f.body for f in chosen)
-        protos = "\n".join(f"{f.signature};  /* body omitted */" for f in sorted(omitted, key=lambda f: f.start))
+        lines = [f"{f.signature};  /* body omitted */" for f in sorted(omitted, key=lambda f: f.start)]
+        if strict:
+            kept = []
+            for line in lines:
+                if used + len(line) + 1 > budget:
+                    break
+                kept.append(line)
+                used += len(line) + 1
+            if len(kept) < len(lines):
+                kept.append(f"/* ... {len(lines) - len(kept)} more functions left out (no room) */")
+            lines = kept
+        protos = "\n".join(lines)
         out.append(f"/* ===== {_rel(p, src)} (reduced: {len(chosen)} functions in full, "
                    f"{len(omitted)} as prototypes) ===== */\n{glue_text}\n\n{body}\n\n{protos}")
     text = "\n\n".join(out)
-    return text, {"mode": "reduced", "chars": len(text), "original_chars": total, "budget_chars": budget}
+    return text, {"mode": "reduced", "chars": len(text), "original_chars": total, "budget_chars": budget,
+                  **({"strict": True} if strict else {})}

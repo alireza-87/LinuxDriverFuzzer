@@ -37,6 +37,8 @@ num_ctx = 65536
 temperature = 0.2
 # max generated tokens, thinking included; must fit in num_ctx next to the prompt
 num_predict = 40960
+# true/false, or a thinking level the model defines: Qwen4 has low, medium, high (its default),
+# xhigh, max. The TUI lists what the chosen model supports (Ollama's /api/show)
 think = true
 timeout_s = 3600
 # the model may end its output by itself in the middle (mid-sentence, mid-code); resume it from

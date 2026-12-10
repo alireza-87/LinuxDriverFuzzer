@@ -122,7 +122,7 @@ class OllamaDefaults(BaseModel):
     num_ctx: int = 65536
     temperature: float = 0.2
     num_predict: int = 40960
-    think: bool = True
+    think: bool | str = True        # True/False, or a thinking level the model defines (low, medium, high...)
     timeout_s: int = 3600
     resume: bool = True          # go on with an answer the model stopped in the middle of (llm/ollama_backend.py)
     max_resumes: int = 3

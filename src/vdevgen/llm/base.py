@@ -62,6 +62,16 @@ class LLMError(RuntimeError):
     pass
 
 
+class PromptTooLong(LLMError):
+    """The prompt does not fit the model's context, and the backend refused it rather than cut
+    it: nothing was generated. The runner shortens the prompt and asks again. tokens: the
+    prompt's real size, when the backend says it; limit: the context size."""
+
+    def __init__(self, msg: str, tokens: int | None = None, limit: int | None = None) -> None:
+        super().__init__(msg)
+        self.tokens, self.limit = tokens, limit
+
+
 class LLMBackend(ABC):
     name: str = ""
     title: str = ""

@@ -337,8 +337,18 @@ class VdevgenApp(App):
                 yield Label("Temperature")
                 yield Input(str(s.ollama.temperature), id="temperature", type="number")
             with Horizontal(classes="opt"):
-                yield Label("Ollama think")
-                yield Switch(value=s.ollama.think, id="think")
+                yield Label("Ollama thinking")
+                # the choices are the chosen model's own (Ollama /api/show), loaded with the model
+                from ..llm.ollama_backend import think_value, thinking_choices
+                choices, _ = thinking_choices(None)
+                cfg_think = think_value(s.ollama.think)
+                start = "on" if cfg_think is True else "off" if cfg_think is False else str(cfg_think)
+                if start not in [v for _, v in choices]:
+                    choices.append((start, start))
+                yield Select(choices, value=start, allow_blank=False, id="think",
+                             tooltip="how much the model thinks before it answers: on/off, or the levels the "
+                                     "chosen model defines (Qwen4: low, medium, high, xhigh, max); thinking "
+                                     "counts against Ollama max out")
             with Horizontal(classes="opt"):
                 yield Label("Resume cut-off")
                 yield Switch(value=s.ollama.resume, id="resume",
@@ -529,6 +539,39 @@ class VdevgenApp(App):
         models = b.list_models() if ok else []
         self.call_from_thread(self._models_ready, backend, models, ok, why)
 
+    @on(Select.Changed, "#model")
+    def _model_changed(self, ev: Select.Changed) -> None:
+        if self.query_one("#backend", Select).value == "ollama" and ev.value not in (Select.BLANK, None) \
+                and not self.query_one("#model_custom", Input).value.strip():
+            self.load_thinking(str(ev.value))
+
+    @on(Input.Changed, "#model_custom")
+    def _model_typed(self, ev: Input.Changed) -> None:
+        if self.query_one("#backend", Select).value != "ollama":
+            return
+        m = ev.value.strip()
+        if not m:
+            v = self.query_one("#model", Select).value
+            m = "" if v in (Select.BLANK, None) else str(v)
+        self.load_thinking(m)
+
+    @work(thread=True, exclusive=True, group="thinking")
+    def load_thinking(self, model: str) -> None:
+        """the thinking levels the chosen Ollama model supports (or on/off)"""
+        from ..llm import registry
+        levels = registry.get("ollama").thinking_levels(model) if model else None
+        self.call_from_thread(self._thinking_ready, levels)
+
+    def _thinking_ready(self, levels) -> None:
+        from ..llm.ollama_backend import thinking_choices
+        sel = self.query_one("#think", Select)
+        cur = sel.value
+        choices, default = thinking_choices(levels)
+        with sel.prevent(Select.Changed):
+            sel.set_options(choices)
+            # keep the choice if this model has it (off stays off); else the model's default
+            sel.value = cur if cur in [v for _, v in choices] else default
+
     def _models_ready(self, backend: str, models: list[str], ok: bool, why: str) -> None:
         sel = self.query_one("#model", Select)
         sel.set_options([(m, m) for m in models])
@@ -548,13 +591,14 @@ class VdevgenApp(App):
         return str(v)
 
     def backend_options(self, backend: str) -> dict:
+        from ..llm.ollama_backend import think_value
         if backend == "claude":
             e = self.query_one("#effort", Select).value
             return {"effort": e} if e else {}
         return {"num_ctx": int(self.query_one("#num_ctx", Input).value or 0) or settings().ollama.num_ctx,
                 "num_predict": int(self.query_one("#num_predict", Input).value or 0) or settings().ollama.num_predict,
                 "temperature": float(self.query_one("#temperature", Input).value or 0.2),
-                "think": self.query_one("#think", Switch).value,
+                "think": think_value(self.query_one("#think", Select).value),
                 "resume": self.query_one("#resume", Switch).value}
 
     # ------------------------------------------------------------ actions

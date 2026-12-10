@@ -2,9 +2,13 @@
 
 Ollama runs on the host (GPU). Things that silently hurt a local model and are
 therefore checked and recorded on every call:
-  * num_ctx is always set explicitly (the server default is small and the
-    prompt would be truncated without any error);
-  * prompt_eval_count is compared with an estimate of the prompt size;
+  * num_ctx is always set explicitly (the server default is small), and every
+    request is sent with truncate and shift off: by default Ollama cuts a prompt
+    longer than num_ctx without any error (keeping its start and its end), and
+    the model answers a prompt with the middle missing. Now it refuses it
+    (PromptTooLong, with the real token count) and the runner shortens it;
+  * prompt_eval_count is compared with an estimate of the prompt size (a server
+    that ignores truncate=false);
   * the GPU/CPU split of the loaded model (`ollama ps`) is recorded;
   * the model's thinking is kept apart from the answer;
   * an answer the model stops in the middle of is resumed (option `resume`).
@@ -33,7 +37,7 @@ from collections import deque
 import ollama
 
 from ..config import settings
-from .base import LLMBackend, LLMError, LLMRequest, LLMResponse, ProgressFn
+from .base import LLMBackend, LLMError, LLMRequest, LLMResponse, ProgressFn, PromptTooLong
 
 
 QUICK_TRIES = 12      # rounds per cut that may stop again at once (see the module docstring)
@@ -67,6 +71,56 @@ def cut_off(content: str, thinking: str, done_reason: str | None) -> str:
         return ""
     block = content[content.rfind("```"):]
     return "" if code_complete(block.partition("\n")[2]) else "answer"
+
+
+def prompt_too_long(e: Exception, num_ctx: int) -> PromptTooLong | None:
+    """Ollama's refusal of a prompt longer than the context (sent with truncate off), with the
+    sizes it gives: llama-server says 'request (N tokens) exceeds the available context size
+    (M tokens)' with n_prompt_tokens/n_ctx; other versions 'prompt is longer than the context length'."""
+    text = str(getattr(e, "error", "") or e)
+    if getattr(e, "status_code", None) != 400 or not re.search(
+            r"exceed_context_size|exceeds the available context size|longer than the context length", text):
+        return None
+    n = re.search(r'"n_prompt_tokens"\s*:\s*(\d+)|request \((\d+) tokens\)', text)
+    c = re.search(r'"n_ctx"\s*:\s*(\d+)|context size \((\d+) tokens\)', text)
+    tokens = int(n.group(1) or n.group(2)) if n else None
+    limit = int(c.group(1) or c.group(2)) if c else (num_ctx or None)
+    size = f"{tokens} tokens" if tokens else "too long"
+    return PromptTooLong(f"ollama: the prompt ({size}) does not fit the context (num_ctx {limit})",
+                         tokens=tokens, limit=limit)
+
+
+def think_value(v) -> bool | str:
+    """The think option as Ollama takes it: True/False, or a thinking level the model defines
+    (Qwen4: low, medium, high, xhigh, max). "on"/"off" (TUI), "true"/"false" (CLI, config) are
+    True/False; a level is passed on as it is (Ollama uses the model's default for one it does not know)."""
+    if isinstance(v, str):
+        w = v.strip().lower()
+        if w in ("off", "false", "no", "0"):
+            return False
+        if w in ("", "on", "true", "yes", "1"):
+            return True
+        return w
+    return bool(v)
+
+
+def thinking_choices(levels) -> tuple[list[tuple[str, str]], str]:
+    """(label, value) choices for the TUI and the default value, from thinking_levels(): the
+    model's own levels, or on/off when Ollama does not say"""
+    if not levels:
+        return [("on", "on"), ("off", "off")], "on"
+    values, default = levels
+    out = []
+    for v in values:
+        val = "off" if v is False else "on" if v is True else str(v)
+        if val not in [x for _, x in out]:
+            out.append((f"{val} (model default)" if v == default and v not in (True, False) else val, val))
+    if not out:
+        return [("on", "on"), ("off", "off")], "on"
+    d = "off" if default is False else "on" if default is True else str(default) if default else ""
+    if d not in [x for _, x in out]:
+        d = next((x for _, x in out if x != "off"), out[0][1])
+    return out, d
 
 
 def repetition_loop(text: str, tail_lines: int = 40) -> str | None:
@@ -107,6 +161,18 @@ class OllamaBackend(LLMBackend):
         return {"num_ctx": c.num_ctx, "temperature": c.temperature, "num_predict": c.num_predict,
                 "think": c.think, "resume": c.resume}
 
+    def thinking_levels(self, model: str) -> tuple[list, object] | None:
+        """The thinking values the model supports and its default, as Ollama reports them (/api/show
+        "thinking"; Qwen4: [False, "low", "medium", "high", "xhigh", "max"], "high"). None when it does
+        not say (an older Ollama, or a model with on/off only); the client drops this field, so raw."""
+        try:
+            info = self.client._request_raw("POST", "/api/show", json={"model": model}).json().get("thinking")
+        except Exception:
+            return None
+        if not isinstance(info, dict) or not isinstance(info.get("values"), list):
+            return None
+        return info["values"], info.get("default")
+
     def context_length(self, model: str) -> int | None:
         try:
             info = self.client.show(model).modelinfo or {}
@@ -116,6 +182,14 @@ class OllamaBackend(LLMBackend):
             if k.endswith(".context_length"):
                 return int(v)
         return None
+
+    def _chat_stream(self, model: str, messages: list[dict], think, options: dict):
+        """/api/chat, streamed, with truncate and shift off: a prompt longer than num_ctx is
+        refused (HTTP 400) instead of cut, and the output stops when the context is full instead
+        of pushing out the start of the prompt (the client's chat() cannot send these two)"""
+        return self.client._request(ollama.ChatResponse, "POST", "/api/chat", stream=True,
+                                    json={"model": model, "messages": messages, "options": options,
+                                          "think": think, "stream": True, "truncate": False, "shift": False})
 
     def _gpu_split(self, model: str) -> dict:
         try:
@@ -130,7 +204,7 @@ class OllamaBackend(LLMBackend):
 
     def generate(self, req: LLMRequest, progress: ProgressFn | None = None) -> LLMResponse:
         opts = {**self.default_options(), **req.options}
-        think = bool(opts.pop("think", True))
+        think = think_value(opts.pop("think", True))       # True/False or a level ("medium")
         resume = bool(opts.pop("resume", True))
         max_resumes = settings().ollama.max_resumes
         opts.pop("timeout_s", None)
@@ -191,13 +265,12 @@ class OllamaBackend(LLMBackend):
                     pass                    # a display problem never stops generation
         emit("prompt")
 
-        def stream_round(messages: list[dict], round_think: bool, round_opts: dict):
+        def stream_round(messages: list[dict], round_think: bool | str, round_opts: dict):
             """one chat request: appends to thinking/content; returns its final chunk"""
             nonlocal n_think, n_ans, t_first, gpu_live, last_loop_check, loop_now, last_live, last_report
             last = None
             try:
-                for chunk in self.client.chat(model=req.model, messages=messages, options=round_opts,
-                                              think=round_think, stream=True):
+                for chunk in self._chat_stream(req.model, messages, round_think, round_opts):
                     if req.options.get("_cancel") is not None and req.options["_cancel"].is_set():
                         raise LLMError("cancelled")
                     msg = chunk.message
@@ -232,6 +305,9 @@ class OllamaBackend(LLMBackend):
             except LLMError:
                 raise
             except ollama.ResponseError as e:
+                too_long = prompt_too_long(e, num_ctx)
+                if too_long is not None:
+                    raise too_long from e
                 raise LLMError(f"ollama: {e.error}") from e
             except Exception as e:
                 raise LLMError(f"ollama: {e}") from e
@@ -241,6 +317,9 @@ class OllamaBackend(LLMBackend):
         final = first = stream_round(messages, think, opts)
         out_tokens = (final.eval_count or 0) if final else 0
         resumes: list[dict] = []
+        p0 = first.prompt_eval_count if first else None
+        if p0 and p0 < len(req.system + req.prompt) / 3.5 * 0.6:
+            resume = False      # a server that ignores truncate=false cut the prompt: resending it cannot work
         while resume and final is not None and len(resumes) < max_resumes:
             th, co = "".join(thinking), "".join(content)
             where = cut_off(co, th, final.done_reason)
@@ -267,9 +346,18 @@ class OllamaBackend(LLMBackend):
                 # again: keep what it saw (a kept newline would come back doubled, ending a "\" macro)
                 start = start.rstrip()
                 thinking[:], content[:] = [th], [start]
-                final = stream_round([*messages, {"role": "assistant", "thinking": th, "content": start}],
-                                     think if where == "answer" else False,
-                                     {**opts, **({"num_predict": budget} if budget is not None else {})})
+                before = final
+                try:
+                    final = stream_round([*messages, {"role": "assistant", "thinking": th, "content": start}],
+                                         think if where == "answer" else False,
+                                         {**opts, **({"num_predict": budget} if budget is not None else {})})
+                except LLMError as e:
+                    if str(e) == "cancelled":
+                        raise
+                    # a resume is an extra: when it fails, the answer is what the model gave before it
+                    thinking[:], content[:], final = [th], [co], before
+                    resumes[-1]["error"] = str(e)[:200]
+                    break
                 n = (final.eval_count or 0) if final else 0
                 out_tokens += n
                 now = "".join(content)          # from the line start: shorter until it rewrites that line
@@ -278,6 +366,11 @@ class OllamaBackend(LLMBackend):
                     break
                 resumes[-1]["retries"] = k + 1
             retried = f", after {resumes[-1]['retries']} tries that stopped again at once" if resumes[-1]["retries"] else ""
+            if resumes[-1].get("error"):
+                warnings.append(f"the model stopped by itself in the middle of its {where} after "
+                                f"{resumes[-1]['after_tokens']} tokens; resuming failed ({resumes[-1]['error']}): "
+                                f"output cut off")
+                break
             if not got_past:
                 if len("".join(content)) < len(co):
                     content[:] = [co]
@@ -305,11 +398,9 @@ class OllamaBackend(LLMBackend):
 
         p_tokens = first.prompt_eval_count if first else None
         est = int(len(req.system + req.prompt) / 3.5)
-        if p_tokens is not None:
-            if num_ctx and p_tokens >= num_ctx * 0.98:
-                warnings.append(f"prompt filled the context ({p_tokens}/{num_ctx} tokens): truncated")
-            elif p_tokens < est * 0.6:
-                warnings.append(f"prompt_eval_count {p_tokens} << estimated {est}: possible truncation")
+        if p_tokens is not None and p_tokens < est * 0.6:
+            # Ollama refuses a prompt that does not fit (truncate=false): only a server that ignores that gets here
+            warnings.append(f"prompt_eval_count {p_tokens} << estimated {est}: possible truncation")
         if final and final.done_reason == "length":
             if num_ctx and p_tokens and p_tokens + out_tokens >= num_ctx - 64:
                 warnings.append(f"context window full (prompt {p_tokens} + output {out_tokens} of "

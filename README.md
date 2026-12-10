@@ -200,7 +200,11 @@ pytest -q tests                    # units + TUI smoke; the e2e tests need Docke
    - Options:
      - all backends: iterations, target stage, source budget
      - Claude: effort
-     - Ollama: `num_ctx`, temperature, think, and **Resume cut-off** (on by default). Some
+     - Ollama: `num_ctx`, temperature, **thinking**, and **Resume cut-off** (on by default).
+       Thinking lists what the chosen model supports, as Ollama reports it (`/api/show`): on/off,
+       or the model's own levels. Qwen4 has off, low, medium, high (its default), xhigh and max.
+       Thinking counts against `num_predict`. On the command line: `-o think=medium`.
+       Resume cut-off: some
        models stop their output at a random point with an ordinary "stop", mid-sentence or
        mid-code. qwen3.8 27B does this in a third to a half of its answers, with its MTP
        draft on or off. The answer is then empty, or its code ends half-written.
@@ -242,6 +246,7 @@ vdevgen analyze -m r6040                    # deterministic analysis
 vdevgen models                              # models per backend
 vdevgen run -m r6040 -b claude --model opus -n 6
 vdevgen run -m r6040 -b ollama --model qwen3.8:27b-gpu -o num_ctx=65536 -o think=true
+vdevgen run -m r6040 -b ollama --model qwen4:35b-a3b-gpu -o num_ctx=98304 -o think=medium
 vdevgen run -p ~/src/mydriver -b claude --model sonnet   # custom driver
 vdevgen run -p ~/src/mydriver -k ~/src/vendor-linux -b claude --model sonnet   # ... with its own kernel tree
 vdevgen run -p ~/src/mydriver -F ~/src/mydriver-fw -b claude --model sonnet  # ... with a firmware folder
@@ -481,7 +486,15 @@ runs isolated:
 - `--system-prompt` (ours replaces the default)
 
 This keeps your own plugins, skills and CLAUDE.md out of the prompt. For Ollama, `num_ctx` is
-always set explicitly. Prompt truncation and CPU offload are detected and recorded as warnings.
+always set explicitly, and requests go out with `truncate` and `shift` off. By default Ollama
+silently cuts a prompt longer than `num_ctx` (keeping its start and end), and the model answers a
+prompt with its middle missing. With the two off, Ollama refuses such a prompt and says its real
+size. vdevgen then shortens the driver source to leave the answer room, and asks again in the same
+iteration (up to 4 times). In that shortened source, the prototypes of the functions left out count
+against the budget too; normally they are added on top of it, and for a very large driver (ath12k:
+2.7 MB of source) they alone are more than the context. If even a 2000-character source does not fit, the driver ends as not
+eligible in iteration 1 ("raise num_ctx"), or the run ends as failed in a later iteration. A
+benchmark goes on with the next driver. CPU offload is detected and recorded as a warning.
 
 **Contamination:** if a driver's device already exists in QEMU (e1000, rtl8139, ...), the
 model may recall it from training. Use such drivers only as positive controls. The driver

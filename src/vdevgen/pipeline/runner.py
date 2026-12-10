@@ -32,7 +32,7 @@ from ..buses import registry as buses
 from ..build import kernel, ktree, qemu
 from ..config import linux_src, paths, settings
 from ..llm import registry as llms
-from ..llm.base import LLMError, LLMRequest
+from ..llm.base import LLMError, LLMRequest, PromptTooLong
 from ..run import report as rreport
 from ..run.vm import ARCHES, VMSpec, device_properties, run_verify
 from . import codeparse, prompting
@@ -55,6 +55,20 @@ class NotEligible(RuntimeError):
     """The driver cannot be attempted (before any LLM call): no supported bus,
     a device that cannot be attached, a module that does not build... A
     benchmark counts these apart from LLM failures."""
+
+
+PROMPT_FIT_TRIES = 4       # shortenings of a prompt the model's context refuses, per iteration
+MIN_SOURCE_CHARS = 2000    # below this the driver source is not worth sending
+
+
+def fitted_source_chars(source_chars: int, prompt_chars: int, prompt_tokens: int, num_ctx: int,
+                        num_predict: int) -> int:
+    """The driver source size (chars) that leaves the answer its room in the context: the
+    prompt's tokens over (num_ctx - room), at the prompt's measured chars per token, with a 15%
+    margin, come off the source. The room: num_predict, at most a third of the context."""
+    room = min(num_predict or num_ctx // 3, num_ctx // 3)
+    excess = prompt_tokens - (num_ctx - room)
+    return int(source_chars - excess * (prompt_chars / prompt_tokens) * 1.15)
 
 
 def resolve_driver(spec: DriverSpec) -> DriverSource:
@@ -296,42 +310,90 @@ class Pipeline:
                 telemetry.span("vdevgen.iteration", **{"vdevgen.iteration": n, "vdevgen.driver": src.module}))
             self.on_event("iteration", {"n": n, "max": cfg.max_iterations})
 
-            # prompt for this iteration
-            if prev_failure is None:
-                prompt = initial
-            else:
-                stage_name, title, details, hints = prev_failure
-                if prev_cut_off:
-                    hints = [*hints, "Your previous answer was cut off at the output-token limit, so the file "
-                             "was incomplete. Reason more briefly and keep the code compact (short comments)."]
-                prompt = prompting.render_feedback(
-                    initial, n, filename, prev_code or "(no code was extracted)",
-                    Stage(prev_eval).name if prev_eval else "none", stage_name, title, details, hints)
-            (it_dir / "system.md").write_text(system)
-            (it_dir / "prompt.md").write_text(prompt)
+            # prompt for this iteration; a prompt the model's context cannot hold is refused
+            # (PromptTooLong): the driver source is shortened and the same iteration asked again
+            fit_notes: list[str] = []
+            gave_up = False
+            while True:
+                if prev_failure is None:
+                    prompt = initial
+                else:
+                    stage_name, title, details, hints = prev_failure
+                    if prev_cut_off:
+                        hints = [*hints, "Your previous answer was cut off at the output-token limit, so the file "
+                                 "was incomplete. Reason more briefly and keep the code compact (short comments)."]
+                    prompt = prompting.render_feedback(
+                        initial, n, filename, prev_code or "(no code was extracted)",
+                        Stage(prev_eval).name if prev_eval else "none", stage_name, title, details, hints)
+                (it_dir / "system.md").write_text(system)
+                (it_dir / "prompt.md").write_text(prompt)
 
-            # LLM -------------------------------------------------------
-            self.stage(n, "llm", "running", f"{cfg.backend}:{cfg.model}")
-            try:
-                with telemetry.span("vdevgen.llm", **{"vdevgen.backend": cfg.backend,
-                                                      "vdevgen.model": cfg.model,
-                                                      "vdevgen.prompt_chars": len(system) + len(prompt)}) as lsp:
-                    resp = backend.generate(
-                        LLMRequest(system=system, prompt=prompt, model=cfg.model,
-                                   options={**cfg.options, "_cancel": self.cancel,
-                                            "_live": lambda d: self.on_event(
-                                                "llm_live", {**d, "iteration": n, "max": cfg.max_iterations})}),
-                        progress=lambda m: self.stage(n, "llm", "running", m))
-                    telemetry.llm_attrs(lsp, cfg.backend, cfg.model, resp)
-            except LLMError as e:
-                self.check_cancel()
-                it.llm_error = str(e)
-                it.seconds = time.monotonic() - t_it
-                self.stage(n, "llm", "fail", str(e)[:200])
-                self._save()
-                raise RuntimeError(f"LLM backend failed: {e}") from e
+                # LLM -------------------------------------------------------
+                self.stage(n, "llm", "running", f"{cfg.backend}:{cfg.model}")
+                try:
+                    with telemetry.span("vdevgen.llm", **{"vdevgen.backend": cfg.backend,
+                                                          "vdevgen.model": cfg.model,
+                                                          "vdevgen.prompt_chars": len(system) + len(prompt)}) as lsp:
+                        resp = backend.generate(
+                            LLMRequest(system=system, prompt=prompt, model=cfg.model,
+                                       options={**cfg.options, "_cancel": self.cancel,
+                                                "_live": lambda d: self.on_event(
+                                                    "llm_live", {**d, "iteration": n, "max": cfg.max_iterations})}),
+                            progress=lambda m: self.stage(n, "llm", "running", m))
+                        telemetry.llm_attrs(lsp, cfg.backend, cfg.model, resp)
+                    break
+                except PromptTooLong as e:
+                    self.check_cancel()
+                    opts = {**backend.default_options(), **cfg.options}
+                    num_ctx = e.limit or int(opts.get("num_ctx") or 0)
+                    new_chars = None
+                    if num_ctx and stats.get("chars") and len(fit_notes) < PROMPT_FIT_TRIES:
+                        # the real size when the backend says it; else just over the context
+                        tokens = e.tokens if e.tokens and e.tokens > num_ctx else num_ctx + 1
+                        new_chars = fitted_source_chars(stats["chars"], len(system) + len(prompt), tokens,
+                                                        num_ctx, int(opts.get("num_predict") or 0))
+                        if not e.tokens or fit_notes:       # a guess, or the last cut was not enough
+                            new_chars = min(new_chars, int(stats["chars"] * 0.75))
+                        if not stats.get("strict") and stats.get("budget_chars"):
+                            # the strict bundle fills its budget with whole functions, which take more tokens
+                            # per char than the prototypes they replace: never above the budget so far
+                            new_chars = min(new_chars, int(stats["budget_chars"]))
+                    if new_chars is None or new_chars < MIN_SOURCE_CHARS:
+                        it.llm_error = str(e)
+                        it.summary = "the prompt does not fit the model's context"
+                        self.stage(n, "llm", "fail", str(e)[:200])
+                        why = (f"{e}; after {len(fit_notes)} shortenings (driver source now {stats.get('chars')} chars) "
+                               f"it still does not fit" if fit_notes and new_chars is None else
+                               f"{e}; even the driver source cut to {MIN_SOURCE_CHARS} chars would not leave the "
+                               f"answer room") + ": raise num_ctx"
+                        if n == 1:
+                            it.seconds = time.monotonic() - t_it
+                            self._save()
+                            raise NotEligible(why) from e
+                        self.log(f"iteration {n}: {why}; stopping")
+                        self._finish_iter(it, t_it)
+                        gave_up = True
+                        break
+                    # strict: the prototypes of left-out functions count too (they alone can be over the budget)
+                    driver_text, stats = source_bundle(src, facts, int(new_chars / 3.5), strict=True)
+                    rec.source_stats = stats
+                    system, initial = prompting.render_initial(facts, bus, driver_text, stats, arch, prof.machine,
+                                                               linux_version=kernel.release(arch, tree))
+                    note = f"{e}: driver source shortened to {stats['chars']} chars, asked again"
+                    fit_notes.append(note)
+                    self.log(note)
+                    self.on_event("warning", {"message": note[:200]})
+                except LLMError as e:
+                    self.check_cancel()
+                    it.llm_error = str(e)
+                    it.seconds = time.monotonic() - t_it
+                    self.stage(n, "llm", "fail", str(e)[:200])
+                    self._save()
+                    raise RuntimeError(f"LLM backend failed: {e}") from e
+            if gave_up:
+                break
             it.llm_seconds, it.input_tokens, it.output_tokens = resp.seconds, resp.input_tokens, resp.output_tokens
-            it.cost_usd, it.llm_warnings = resp.cost_usd, resp.warnings
+            it.cost_usd, it.llm_warnings = resp.cost_usd, [*fit_notes, *resp.warnings]
             (it_dir / "response.md").write_text(resp.text)
             if resp.thinking:
                 (it_dir / "thinking.md").write_text(resp.thinking)
@@ -345,14 +407,14 @@ class Pipeline:
             # iterations with the measured ratio
             opts = resp.meta.get("options") or {}
             num_ctx, num_pred = int(opts.get("num_ctx") or 0), int(opts.get("num_predict") or 0)
-            if num_ctx and resp.input_tokens:
-                min_room = min(num_pred or num_ctx // 3, num_ctx // 3)
-                excess = resp.input_tokens - (num_ctx - min_room)
-                if excess > 0 and stats.get("chars"):
-                    ratio = (len(system) + len(prompt)) / resp.input_tokens
-                    new_chars = int(stats["chars"] - excess * ratio * 1.15)
-                    if new_chars > 2000:
-                        driver_text, stats = source_bundle(src, facts, int(new_chars / 3.5))
+            if num_ctx and resp.input_tokens and stats.get("chars"):
+                ratio = (len(system) + len(prompt)) / resp.input_tokens
+                new_chars = fitted_source_chars(stats["chars"], len(system) + len(prompt), resp.input_tokens,
+                                                num_ctx, num_pred)
+                if new_chars < stats["chars"]:
+                    if new_chars > MIN_SOURCE_CHARS:
+                        driver_text, stats = source_bundle(src, facts, int(new_chars / 3.5),
+                                                           strict=bool(stats.get("strict")))
                         rec.source_stats = stats
                         system, initial = prompting.render_initial(facts, bus, driver_text, stats, arch,
                                                                    prof.machine,
