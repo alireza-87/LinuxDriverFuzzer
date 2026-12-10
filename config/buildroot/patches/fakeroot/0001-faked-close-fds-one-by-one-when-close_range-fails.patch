@@ -1,0 +1,31 @@
+faked: close the descriptors one by one whenever close_range fails
+
+fakeroot 1.36 falls back to the close() loop only when close_range fails with
+ENOSYS. A container's seccomp filter may refuse it with EPERM instead; the
+daemon then keeps the fakeroot script's pipe open and the script waits for
+it forever (Buildroot's rootfs image step hangs, using no CPU). errno is also
+not reset before the call, so a stale value decided the fallback.
+
+Added by vdevgen (config/buildroot/patches).
+
+--- a/faked.c	2026-12-10 16:09:10.309199517 -0700
++++ b/faked.c	2026-12-10 16:09:10.355812201 -0700
+@@ -1560,13 +1560,17 @@
+       fflush(stdout);
+ 
+ #ifdef HAVE_CLOSE_RANGE
++      errno = 0;
+ # ifdef FAKEROOT_FAKENET
+       close_range(0, sd-1, 0);
+       close_range(sd+1, num_fds, 0);
+ # else /* !FAKEROOT_FAKENET */
+       close_range(0, num_fds, 0);
+ # endif
+-      if (errno == ENOSYS) {
++      /* vdevgen: close them one by one whenever close_range failed, not only when the kernel
++         lacks it: a container's seccomp filter may refuse it with EPERM, and the daemon then
++         kept the pipe to the fakeroot script open, which waited for it forever */
++      if (errno != 0) {
+ #endif /* HAVE_CLOSE_RANGE */
+ 
+       /* This is the child closing its file descriptors. */
