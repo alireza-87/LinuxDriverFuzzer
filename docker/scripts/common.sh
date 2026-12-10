@@ -6,6 +6,17 @@ VDEVGEN_ROOT=${VDEVGEN_ROOT:-/vdevgen}
 WORK=${WORK:-/work}
 JOBS=${JOBS:-$(nproc)}
 
+# Some Docker setups (docker.service with LimitNOFILE=infinity) give containers an open-file limit
+# of about a billion. When the kernel or Docker refuses close_range (kernels before 5.9, older
+# Docker seccomp profiles), fakeroot (Buildroot's rootfs image step) closes every descriptor up to
+# that limit one by one: minutes to hours that look like a hang. No build here needs more than
+# 65536 open files, and lowering the soft limit needs no privileges.
+_nofile=$(ulimit -Sn)
+if [ "$_nofile" = unlimited ] || [ "$_nofile" -gt 65536 ]; then
+    ulimit -Sn 65536
+fi
+unset _nofile
+
 log() { printf '[vdevgen] %s\n' "$*" >&2; }
 die() { printf '[vdevgen] ERROR: %s\n' "$*" >&2; exit 1; }
 
